@@ -1,0 +1,22 @@
+# Local agent skills
+.agents/
+
+# Node / Frontend
+node_modules/
+dist/
+coverage/
+*.local
+
+# Rust / Tauri
+target/
+src-tauri/target/
+src-tauri/gen/schemas/
+
+# OS / Editor
+.DS_Store
+Thumbs.db
+*.swp
+*.swo
+.vscode/
+.idea/
+*.log
