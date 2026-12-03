@@ -5,7 +5,7 @@ use std::thread;
 
 use cc_switch_pure_lib::core::{
     ClaudeAuthField, ClaudeModelConfig, ClaudeProviderSettings, CoreError, CreateProviderInput,
-    EnvironmentPaths, ProviderSpec, SwitchService, TargetAgent,
+    EnvironmentPaths, ProviderSpec, SwitchService, TargetAgent, UpdateProviderInput,
 };
 use serde_json::Value;
 use tempfile::TempDir;
@@ -31,6 +31,16 @@ fn relay_input(
             base_url: base_url.to_string(),
             api_key: api_key.to_string(),
             auth_field,
+            models,
+        }),
+    }
+}
+
+fn official_input(name: &str, api_key: &str, models: ClaudeModelConfig) -> CreateProviderInput {
+    CreateProviderInput {
+        name: name.to_string(),
+        spec: ProviderSpec::ClaudeCode(ClaudeProviderSettings::OfficialApiKey {
+            api_key: api_key.to_string(),
             models,
         }),
     }
@@ -636,4 +646,660 @@ fn concurrent_switches_serialize_without_corruption() {
 
     assert!(!has_temp_files(&paths.claude_config_dir));
     assert!(!has_temp_files(&paths.app_data_dir));
+}
+
+#[test]
+fn add_claude_official_api_key_persists_without_base_url_and_validates_required_fields() {
+    let tmp = TempDir::new().expect("tempdir");
+    let paths = test_paths(&tmp);
+    let service = SwitchService::new(paths.clone());
+
+    let empty_name = official_input("  ", "sk-ant-official", ClaudeModelConfig::default());
+    assert!(matches!(
+        service.add_provider(empty_name),
+        Err(CoreError::Validation(_))
+    ));
+
+    let empty_key = official_input("Anthropic 官方", "   ", ClaudeModelConfig::default());
+    assert!(matches!(
+        service.add_provider(empty_key),
+        Err(CoreError::Validation(_))
+    ));
+    assert!(!paths.store_file().exists());
+
+    let added = service
+        .add_provider(official_input(
+            "  Anthropic 官方  ",
+            "  sk-ant-api03-official-9999  ",
+            ClaudeModelConfig {
+                model: Some("  claude-sonnet-4-5  ".to_string()),
+                sonnet_model: None,
+                opus_model: Some("claude-opus-4-1".to_string()),
+                haiku_model: Some("   ".to_string()),
+                small_fast_model: None,
+            },
+        ))
+        .expect("add official provider");
+
+    assert_eq!(added.providers.len(), 1);
+    assert_eq!(added.active_provider_id, None);
+    assert_eq!(added.providers[0].name, "Anthropic 官方");
+    assert_eq!(
+        added.providers[0].spec,
+        ProviderSpec::ClaudeCode(ClaudeProviderSettings::OfficialApiKey {
+            api_key: "sk-ant-api03-official-9999".to_string(),
+            models: ClaudeModelConfig {
+                model: Some("claude-sonnet-4-5".to_string()),
+                sonnet_model: None,
+                opus_model: Some("claude-opus-4-1".to_string()),
+                haiku_model: None,
+                small_fast_model: None,
+            },
+        })
+    );
+    assert!(!paths.claude_live_config_path().exists());
+}
+
+#[test]
+fn switch_to_claude_official_api_key_clears_relay_fields_and_preserves_non_owned() {
+    let tmp = TempDir::new().expect("tempdir");
+    let paths = test_paths(&tmp);
+    fs::create_dir_all(&paths.claude_config_dir).expect("create claude dir");
+
+    let original = "{\n    \"hooks\": {\n        \"PostToolUse\": [\n            \"echo done\"\n        ]\n    },\n    \"model\": \"stale-cli-model\",\n    \"mcpServers\": {\n        \"fs\": {\n            \"command\": \"npx\"\n        }\n    },\n    \"env\": {\n        \"DISABLE_TELEMETRY\": \"1\",\n        \"ANTHROPIC_BASE_URL\": \"https://stale-relay.example.com\",\n        \"ANTHROPIC_AUTH_TOKEN\": \"sk-stale-relay-token\",\n        \"ANTHROPIC_DEFAULT_HAIKU_MODEL\": \"stale-haiku\",\n        \"API_TIMEOUT_MS\": \"600000\"\n    }\n}\n";
+    let live_path = paths.claude_live_config_path();
+    fs::write(&live_path, original).expect("write initial live config");
+
+    let service = SwitchService::new(paths.clone());
+    let added = service
+        .add_provider(official_input(
+            "Anthropic 官方",
+            "sk-ant-api03-official-1234",
+            ClaudeModelConfig {
+                model: Some("claude-sonnet-4-5".to_string()),
+                sonnet_model: Some("claude-sonnet-4-5".to_string()),
+                opus_model: None,
+                haiku_model: None,
+                small_fast_model: Some("claude-haiku-4-5".to_string()),
+            },
+        ))
+        .expect("add official provider");
+    let official_id = added.providers[0].id.clone();
+
+    let switched = service
+        .switch_provider(TargetAgent::ClaudeCode, &official_id)
+        .expect("switch to official provider");
+    assert_eq!(
+        switched.active_provider_id.as_deref(),
+        Some(official_id.as_str())
+    );
+
+    #[cfg(unix)]
+    assert_eq!(file_mode(&live_path), 0o600);
+
+    let updated_raw = fs::read_to_string(&live_path).expect("read updated live config");
+    assert!(
+        updated_raw.contains("\n    \"hooks\":"),
+        "should preserve 4-space indentation"
+    );
+
+    let json: Value = serde_json::from_str(&updated_raw).expect("parse updated json");
+    let root = json.as_object().expect("root object");
+    let root_keys: Vec<&str> = root.keys().map(String::as_str).collect();
+    assert_eq!(root_keys.join(","), "hooks,mcpServers,env");
+    assert_eq!(root["hooks"]["PostToolUse"][0], "echo done");
+    assert_eq!(root["mcpServers"]["fs"]["command"], "npx");
+
+    let env = root["env"].as_object().expect("env object");
+    assert!(!env.contains_key("ANTHROPIC_BASE_URL"));
+    assert!(!env.contains_key("ANTHROPIC_AUTH_TOKEN"));
+    assert!(!env.contains_key("ANTHROPIC_DEFAULT_OPUS_MODEL"));
+    assert!(!env.contains_key("ANTHROPIC_DEFAULT_HAIKU_MODEL"));
+
+    assert_eq!(env["DISABLE_TELEMETRY"], "1");
+    assert_eq!(env["API_TIMEOUT_MS"], "600000");
+    assert_eq!(env["ANTHROPIC_API_KEY"], "sk-ant-api03-official-1234");
+    assert_eq!(env["ANTHROPIC_MODEL"], "claude-sonnet-4-5");
+    assert_eq!(env["ANTHROPIC_DEFAULT_SONNET_MODEL"], "claude-sonnet-4-5");
+    assert_eq!(env["ANTHROPIC_SMALL_FAST_MODEL"], "claude-haiku-4-5");
+
+    let env_keys: Vec<&str> = env.keys().map(String::as_str).collect();
+    let expected_env_keys = [
+        "DISABLE_TELEMETRY",
+        "API_TIMEOUT_MS",
+        "ANTHROPIC_API_KEY",
+        "ANTHROPIC_MODEL",
+        "ANTHROPIC_DEFAULT_SONNET_MODEL",
+        "ANTHROPIC_SMALL_FAST_MODEL",
+    ];
+    assert_eq!(env_keys, expected_env_keys);
+}
+
+#[test]
+fn switch_between_claude_relay_and_official_api_key_round_trips_cleanly() {
+    let tmp = TempDir::new().expect("tempdir");
+    let paths = test_paths(&tmp);
+    let service = SwitchService::new(paths.clone());
+
+    let s1 = service
+        .add_provider(relay_input(
+            "中转站",
+            "https://relay.example.com",
+            "sk-relay-token",
+            ClaudeAuthField::AnthropicAuthToken,
+            ClaudeModelConfig {
+                model: Some("relay-model".to_string()),
+                ..ClaudeModelConfig::default()
+            },
+        ))
+        .expect("add relay");
+    let relay_id = s1.providers[0].id.clone();
+
+    let official_in = official_input("官方直连", "sk-official-key", ClaudeModelConfig::default());
+    let s2 = service.add_provider(official_in).expect("add official");
+    let official_id = s2.providers[1].id.clone();
+
+    service
+        .switch_provider(TargetAgent::ClaudeCode, &relay_id)
+        .expect("switch to relay");
+    service
+        .switch_provider(TargetAgent::ClaudeCode, &official_id)
+        .expect("switch to official");
+
+    let raw_official = fs::read_to_string(paths.claude_live_config_path()).expect("read official");
+    let json_official: Value = serde_json::from_str(&raw_official).expect("parse official");
+    let env_official = json_official["env"].as_object().expect("official env");
+    assert_eq!(env_official["ANTHROPIC_API_KEY"], "sk-official-key");
+    assert!(!env_official.contains_key("ANTHROPIC_BASE_URL"));
+    assert!(!env_official.contains_key("ANTHROPIC_AUTH_TOKEN"));
+    assert!(!env_official.contains_key("ANTHROPIC_MODEL"));
+
+    service
+        .switch_provider(TargetAgent::ClaudeCode, &relay_id)
+        .expect("switch back to relay");
+
+    let raw_relay = fs::read_to_string(paths.claude_live_config_path()).expect("read relay");
+    let json_relay: Value = serde_json::from_str(&raw_relay).expect("parse relay");
+    let env = json_relay["env"].as_object().expect("relay env");
+    assert_eq!(env["ANTHROPIC_BASE_URL"], "https://relay.example.com");
+    assert_eq!(env["ANTHROPIC_AUTH_TOKEN"], "sk-relay-token");
+    assert_eq!(env["ANTHROPIC_MODEL"], "relay-model");
+    assert!(!env.contains_key("ANTHROPIC_API_KEY"));
+}
+
+#[test]
+fn edit_inactive_provider_updates_store_without_touching_live_config() {
+    let tmp = TempDir::new().expect("tempdir");
+    let paths = test_paths(&tmp);
+    let service = SwitchService::new(paths.clone());
+
+    let s1 = service
+        .add_provider(relay_input(
+            "生效中转",
+            "https://active.example.com",
+            "sk-active",
+            ClaudeAuthField::AnthropicAuthToken,
+            ClaudeModelConfig::default(),
+        ))
+        .expect("add active");
+    let id_a = s1.providers[0].id.clone();
+
+    let s2 = service
+        .add_provider(relay_input(
+            "备用中转",
+            "https://backup.example.com",
+            "sk-backup-old",
+            ClaudeAuthField::AnthropicAuthToken,
+            ClaudeModelConfig::default(),
+        ))
+        .expect("add backup");
+    let id_b = s2.providers[1].id.clone();
+
+    service
+        .switch_provider(TargetAgent::ClaudeCode, &id_a)
+        .expect("switch to active");
+    let live_path = paths.claude_live_config_path();
+    let live_before = fs::read(&live_path).expect("read live before edit");
+
+    let updated = service
+        .update_provider(UpdateProviderInput {
+            id: id_b.clone(),
+            name: "  官方备用  ".to_string(),
+            spec: ProviderSpec::ClaudeCode(ClaudeProviderSettings::OfficialApiKey {
+                api_key: "sk-official-new".to_string(),
+                models: ClaudeModelConfig {
+                    model: Some("claude-sonnet-4-5".to_string()),
+                    ..ClaudeModelConfig::default()
+                },
+            }),
+        })
+        .expect("edit inactive provider");
+
+    assert_eq!(updated.active_provider_id.as_deref(), Some(id_a.as_str()));
+    let edited_b = updated
+        .providers
+        .iter()
+        .find(|p| p.id == id_b)
+        .expect("edited provider exists");
+    assert_eq!(edited_b.name, "官方备用");
+    assert_eq!(
+        edited_b.spec,
+        ProviderSpec::ClaudeCode(ClaudeProviderSettings::OfficialApiKey {
+            api_key: "sk-official-new".to_string(),
+            models: ClaudeModelConfig {
+                model: Some("claude-sonnet-4-5".to_string()),
+                ..ClaudeModelConfig::default()
+            },
+        })
+    );
+
+    // Editing an inactive Provider must never touch the Live Config.
+    assert_eq!(fs::read(&live_path).expect("read live after"), live_before);
+
+    // Persisted store reflects the edit across reloads.
+    let reloaded = SwitchService::new(paths)
+        .get_snapshot(TargetAgent::ClaudeCode)
+        .expect("reload snapshot");
+    assert_eq!(reloaded.providers, updated.providers);
+}
+
+#[test]
+fn edit_active_provider_immediately_rewrites_live_config_including_mode_change() {
+    let tmp = TempDir::new().expect("tempdir");
+    let paths = test_paths(&tmp);
+    fs::create_dir_all(&paths.claude_config_dir).expect("create claude dir");
+    let live_path = paths.claude_live_config_path();
+    let initial =
+        "{\n  \"hooks\": {\"keep\": true},\n  \"env\": {\"DISABLE_TELEMETRY\": \"1\"}\n}\n";
+    fs::write(&live_path, initial).expect("write initial live config");
+
+    let service = SwitchService::new(paths.clone());
+    let added = service
+        .add_provider(relay_input(
+            "主力中转",
+            "https://old.relay.example.com",
+            "sk-old-token",
+            ClaudeAuthField::AnthropicAuthToken,
+            ClaudeModelConfig {
+                model: Some("claude-old".to_string()),
+                ..ClaudeModelConfig::default()
+            },
+        ))
+        .expect("add relay");
+    let id = added.providers[0].id.clone();
+
+    service
+        .switch_provider(TargetAgent::ClaudeCode, &id)
+        .expect("switch to active");
+
+    // Step 1: Edit Active Provider within relay mode (URL, key, auth field, model).
+    let edited_relay = service
+        .update_provider(UpdateProviderInput {
+            id: id.clone(),
+            name: "主力中转 v2".to_string(),
+            spec: ProviderSpec::ClaudeCode(ClaudeProviderSettings::ThirdPartyRelay {
+                base_url: "https://new.relay.example.com".to_string(),
+                api_key: "sk-new-apikey".to_string(),
+                auth_field: ClaudeAuthField::AnthropicApiKey,
+                models: ClaudeModelConfig {
+                    model: Some("claude-sonnet-4-5".to_string()),
+                    opus_model: Some("claude-opus-4-1".to_string()),
+                    ..ClaudeModelConfig::default()
+                },
+            }),
+        })
+        .expect("edit active relay provider");
+    assert_eq!(
+        edited_relay.active_provider_id.as_deref(),
+        Some(id.as_str())
+    );
+
+    let raw_v2 = fs::read_to_string(&live_path).expect("read v2 live config");
+    let json_v2: Value = serde_json::from_str(&raw_v2).expect("parse v2 json");
+    assert_eq!(json_v2["hooks"]["keep"], true);
+    let env_v2 = json_v2["env"].as_object().expect("env v2");
+    assert_eq!(env_v2["DISABLE_TELEMETRY"], "1");
+    assert_eq!(
+        env_v2["ANTHROPIC_BASE_URL"],
+        "https://new.relay.example.com"
+    );
+    assert_eq!(env_v2["ANTHROPIC_API_KEY"], "sk-new-apikey");
+    assert!(!env_v2.contains_key("ANTHROPIC_AUTH_TOKEN"));
+    assert_eq!(env_v2["ANTHROPIC_MODEL"], "claude-sonnet-4-5");
+    assert_eq!(env_v2["ANTHROPIC_DEFAULT_OPUS_MODEL"], "claude-opus-4-1");
+
+    // Step 2: Edit Active Provider switching mode from relay to official API key.
+    service
+        .update_provider(UpdateProviderInput {
+            id: id.clone(),
+            name: "已转为官方".to_string(),
+            spec: ProviderSpec::ClaudeCode(ClaudeProviderSettings::OfficialApiKey {
+                api_key: "sk-ant-api03-switched".to_string(),
+                models: ClaudeModelConfig::default(),
+            }),
+        })
+        .expect("edit active provider to official mode");
+
+    let raw_v3 = fs::read_to_string(&live_path).expect("read v3 live config");
+    let json_v3: Value = serde_json::from_str(&raw_v3).expect("parse v3 json");
+    assert_eq!(json_v3["hooks"]["keep"], true);
+    let env_v3 = json_v3["env"].as_object().expect("env v3");
+    assert_eq!(env_v3["DISABLE_TELEMETRY"], "1");
+    assert_eq!(env_v3["ANTHROPIC_API_KEY"], "sk-ant-api03-switched");
+    assert!(!env_v3.contains_key("ANTHROPIC_BASE_URL"));
+    assert!(!env_v3.contains_key("ANTHROPIC_AUTH_TOKEN"));
+    assert!(!env_v3.contains_key("ANTHROPIC_MODEL"));
+    assert!(!env_v3.contains_key("ANTHROPIC_DEFAULT_OPUS_MODEL"));
+}
+
+#[test]
+fn edit_active_provider_aborts_atomically_when_live_config_is_malformed() {
+    let tmp = TempDir::new().expect("tempdir");
+    let paths = test_paths(&tmp);
+    let service = SwitchService::new(paths.clone());
+
+    let added = service
+        .add_provider(relay_input(
+            "原始中转",
+            "https://orig.example.com",
+            "sk-orig-key",
+            ClaudeAuthField::AnthropicAuthToken,
+            ClaudeModelConfig::default(),
+        ))
+        .expect("add provider");
+    let id = added.providers[0].id.clone();
+
+    service
+        .switch_provider(TargetAgent::ClaudeCode, &id)
+        .expect("switch active");
+
+    // Corrupt the Live Config externally before editing the Active Provider.
+    let live_path = paths.claude_live_config_path();
+    let malformed = b"{\n  \"env\": [broken json\n";
+    fs::write(&live_path, malformed).expect("corrupt live config");
+
+    let err = service
+        .update_provider(UpdateProviderInput {
+            id: id.clone(),
+            name: "尝试修改名称".to_string(),
+            spec: ProviderSpec::ClaudeCode(ClaudeProviderSettings::ThirdPartyRelay {
+                base_url: "https://changed.example.com".to_string(),
+                api_key: "sk-changed-key".to_string(),
+                auth_field: ClaudeAuthField::AnthropicApiKey,
+                models: ClaudeModelConfig::default(),
+            }),
+        })
+        .expect_err("malformed live config must abort active provider edit");
+
+    assert!(matches!(err, CoreError::LiveConfigParse { .. }));
+
+    // Neither Live Config nor providers.json may diverge.
+    assert_eq!(fs::read(&live_path).expect("read malformed"), malformed);
+    assert!(!has_temp_files(&paths.claude_config_dir));
+    assert!(!has_temp_files(&paths.app_data_dir));
+
+    let reloaded = SwitchService::new(paths)
+        .get_snapshot(TargetAgent::ClaudeCode)
+        .expect("reload after failed edit");
+    assert_eq!(reloaded.active_provider_id.as_deref(), Some(id.as_str()));
+    assert_eq!(reloaded.providers[0].name, "原始中转");
+    assert_eq!(reloaded.providers[0].spec, added.providers[0].spec);
+}
+
+#[test]
+fn edit_provider_validates_inputs_and_rejects_unknown_id() {
+    let tmp = TempDir::new().expect("tempdir");
+    let paths = test_paths(&tmp);
+    let service = SwitchService::new(paths);
+
+    let added = service
+        .add_provider(relay_input(
+            "中转站",
+            "https://relay.example.com",
+            "sk-valid",
+            ClaudeAuthField::AnthropicAuthToken,
+            ClaudeModelConfig::default(),
+        ))
+        .expect("add provider");
+    let id = added.providers[0].id.clone();
+
+    let empty_name = UpdateProviderInput {
+        id: id.clone(),
+        name: "   ".to_string(),
+        spec: added.providers[0].spec.clone(),
+    };
+    assert!(matches!(
+        service.update_provider(empty_name),
+        Err(CoreError::Validation(_))
+    ));
+
+    let bad_url = UpdateProviderInput {
+        id: id.clone(),
+        name: "中转站".to_string(),
+        spec: ProviderSpec::ClaudeCode(ClaudeProviderSettings::ThirdPartyRelay {
+            base_url: "ftp://invalid.example.com".to_string(),
+            api_key: "sk-valid".to_string(),
+            auth_field: ClaudeAuthField::AnthropicAuthToken,
+            models: ClaudeModelConfig::default(),
+        }),
+    };
+    assert!(matches!(
+        service.update_provider(bad_url),
+        Err(CoreError::Validation(_))
+    ));
+
+    let empty_official_key = UpdateProviderInput {
+        id: id.clone(),
+        name: "官方".to_string(),
+        spec: ProviderSpec::ClaudeCode(ClaudeProviderSettings::OfficialApiKey {
+            api_key: "  ".to_string(),
+            models: ClaudeModelConfig::default(),
+        }),
+    };
+    assert!(matches!(
+        service.update_provider(empty_official_key),
+        Err(CoreError::Validation(_))
+    ));
+
+    let missing_id = UpdateProviderInput {
+        id: "non-existent-id".to_string(),
+        name: "中转站".to_string(),
+        spec: added.providers[0].spec.clone(),
+    };
+    assert!(matches!(
+        service.update_provider(missing_id),
+        Err(CoreError::ProviderNotFound(_))
+    ));
+
+    let snap = service
+        .get_snapshot(TargetAgent::ClaudeCode)
+        .expect("snapshot unchanged");
+    assert_eq!(snap.providers, added.providers);
+}
+
+#[test]
+fn duplicate_provider_creates_distinct_editable_copy_without_altering_active_or_live_config() {
+    let tmp = TempDir::new().expect("tempdir");
+    let paths = test_paths(&tmp);
+    let service = SwitchService::new(paths.clone());
+
+    let added = service
+        .add_provider(relay_input(
+            "主力中转",
+            "https://primary.example.com",
+            "sk-primary-1234",
+            ClaudeAuthField::AnthropicAuthToken,
+            ClaudeModelConfig {
+                model: Some("claude-sonnet-4-5".to_string()),
+                ..ClaudeModelConfig::default()
+            },
+        ))
+        .expect("add relay");
+    let orig_id = added.providers[0].id.clone();
+    let orig_spec = added.providers[0].spec.clone();
+
+    service
+        .switch_provider(TargetAgent::ClaudeCode, &orig_id)
+        .expect("switch active");
+    let live_path = paths.claude_live_config_path();
+    let live_before = fs::read(&live_path).expect("read live before duplicate");
+
+    let dup_1 = service
+        .duplicate_provider(TargetAgent::ClaudeCode, &orig_id)
+        .expect("first duplicate");
+    assert_eq!(dup_1.providers.len(), 2);
+    assert_eq!(dup_1.active_provider_id.as_deref(), Some(orig_id.as_str()));
+
+    let copy_1 = dup_1
+        .providers
+        .iter()
+        .find(|p| p.id != orig_id)
+        .expect("first copy");
+    assert_eq!(copy_1.name, "主力中转 (副本)");
+    assert_eq!(copy_1.spec, orig_spec);
+    assert_eq!(fs::read(&live_path).expect("live unchanged"), live_before);
+
+    // Duplicating a second time produces a unique name and distinct ID.
+    let dup_2 = service
+        .duplicate_provider(TargetAgent::ClaudeCode, &orig_id)
+        .expect("second duplicate");
+    assert_eq!(dup_2.providers.len(), 3);
+    assert_eq!(dup_2.active_provider_id.as_deref(), Some(orig_id.as_str()));
+
+    let copy_2 = dup_2
+        .providers
+        .iter()
+        .find(|p| p.id != orig_id && p.id != copy_1.id)
+        .expect("second copy");
+    assert_eq!(copy_2.name, "主力中转 (副本 2)");
+    assert_eq!(copy_2.spec, orig_spec);
+
+    // Editing the copy leaves the original Active Provider and Live Config untouched.
+    let edited = service
+        .update_provider(UpdateProviderInput {
+            id: copy_1.id.clone(),
+            name: "主力中转 - Opus 变体".to_string(),
+            spec: ProviderSpec::ClaudeCode(ClaudeProviderSettings::ThirdPartyRelay {
+                base_url: "https://primary.example.com".to_string(),
+                api_key: "sk-variant-key".to_string(),
+                auth_field: ClaudeAuthField::AnthropicAuthToken,
+                models: ClaudeModelConfig {
+                    model: Some("claude-opus-4-1".to_string()),
+                    ..ClaudeModelConfig::default()
+                },
+            }),
+        })
+        .expect("edit copy");
+    let orig_after = edited
+        .providers
+        .iter()
+        .find(|p| p.id == orig_id)
+        .expect("original still present");
+    assert_eq!(orig_after.name, "主力中转");
+    assert_eq!(orig_after.spec, orig_spec);
+    let live_after = fs::read(&live_path).expect("read live after copy edit");
+    assert_eq!(live_after, live_before);
+
+    // Unknown ID is rejected cleanly.
+    let missing = service.duplicate_provider(TargetAgent::ClaudeCode, "unknown-id");
+    assert!(matches!(missing, Err(CoreError::ProviderNotFound(_))));
+}
+
+#[test]
+fn delete_inactive_provider_removes_entry_without_touching_live_config() {
+    let tmp = TempDir::new().expect("tempdir");
+    let paths = test_paths(&tmp);
+    let service = SwitchService::new(paths.clone());
+
+    let s1 = service
+        .add_provider(relay_input(
+            "生效中转",
+            "https://active.example.com",
+            "sk-active",
+            ClaudeAuthField::AnthropicAuthToken,
+            ClaudeModelConfig::default(),
+        ))
+        .expect("add A");
+    let id_a = s1.providers[0].id.clone();
+
+    let backup_b = official_input("备用官方", "sk-official", ClaudeModelConfig::default());
+    let s2 = service.add_provider(backup_b).expect("add B");
+    let id_b = s2.providers[1].id.clone();
+
+    service
+        .switch_provider(TargetAgent::ClaudeCode, &id_a)
+        .expect("switch A");
+    let live_path = paths.claude_live_config_path();
+    let live_before = fs::read(&live_path).expect("read live before delete");
+
+    let after_delete = service
+        .delete_provider(TargetAgent::ClaudeCode, &id_b)
+        .expect("delete inactive provider");
+    assert_eq!(after_delete.providers.len(), 1);
+    assert_eq!(after_delete.providers[0].id, id_a);
+    assert_eq!(
+        after_delete.active_provider_id.as_deref(),
+        Some(id_a.as_str())
+    );
+    assert_eq!(fs::read(&live_path).expect("live unchanged"), live_before);
+
+    let missing = service.delete_provider(TargetAgent::ClaudeCode, &id_b);
+    assert!(matches!(missing, Err(CoreError::ProviderNotFound(_))));
+
+    let reloaded = SwitchService::new(paths)
+        .get_snapshot(TargetAgent::ClaudeCode)
+        .expect("reload after delete");
+    assert_eq!(reloaded.providers.len(), 1);
+    assert_eq!(reloaded.providers[0].id, id_a);
+}
+
+#[test]
+fn delete_active_provider_is_rejected_until_switched_to_another() {
+    let tmp = TempDir::new().expect("tempdir");
+    let paths = test_paths(&tmp);
+    let service = SwitchService::new(paths.clone());
+
+    let s1 = service
+        .add_provider(relay_input(
+            "中转 A",
+            "https://a.example.com",
+            "sk-a",
+            ClaudeAuthField::AnthropicAuthToken,
+            ClaudeModelConfig::default(),
+        ))
+        .expect("add A");
+    let id_a = s1.providers[0].id.clone();
+
+    let official_b = official_input("官方 B", "sk-b", ClaudeModelConfig::default());
+    let s2 = service.add_provider(official_b).expect("add B");
+    let id_b = s2.providers[1].id.clone();
+
+    service
+        .switch_provider(TargetAgent::ClaudeCode, &id_a)
+        .expect("switch A");
+
+    let err = service
+        .delete_provider(TargetAgent::ClaudeCode, &id_a)
+        .expect_err("deleting active provider must fail");
+    assert!(matches!(err, CoreError::CannotDeleteActiveProvider));
+    assert!(err.to_string().contains("切换"));
+
+    // Store still contains both providers with A active.
+    let unchanged = service
+        .get_snapshot(TargetAgent::ClaudeCode)
+        .expect("snapshot unchanged");
+    assert_eq!(unchanged.providers.len(), 2);
+    let active_after_reject = unchanged.active_provider_id.as_deref();
+    assert_eq!(active_after_reject, Some(id_a.as_str()));
+
+    // After switching to B, deleting A succeeds cleanly.
+    service
+        .switch_provider(TargetAgent::ClaudeCode, &id_b)
+        .expect("switch B");
+    let after = service
+        .delete_provider(TargetAgent::ClaudeCode, &id_a)
+        .expect("delete former active provider");
+    assert_eq!(after.providers.len(), 1);
+    assert_eq!(after.providers[0].id, id_b);
+    assert_eq!(after.active_provider_id.as_deref(), Some(id_b.as_str()));
 }

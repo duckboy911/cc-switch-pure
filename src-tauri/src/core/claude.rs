@@ -2,7 +2,7 @@ use std::path::Path;
 
 use serde_json::{Map, Value};
 
-use super::domain::{ClaudeAuthField, ClaudeProviderSettings};
+use super::domain::{ClaudeAuthField, ClaudeModelConfig, ClaudeProviderSettings};
 use super::error::CoreError;
 use super::json_patch::{patch_json_object, remove_key, set_string_in_place};
 
@@ -40,6 +40,16 @@ pub fn validate_and_normalize_claude_settings(
                 base_url: trimmed_url.to_string(),
                 api_key: trimmed_key.to_string(),
                 auth_field: *auth_field,
+                models: models.normalized(),
+            })
+        }
+        ClaudeProviderSettings::OfficialApiKey { api_key, models } => {
+            let trimmed_key = api_key.trim();
+            if trimmed_key.is_empty() {
+                return Err(CoreError::Validation("API 密钥不能为空".to_string()));
+            }
+            Ok(ClaudeProviderSettings::OfficialApiKey {
+                api_key: trimmed_key.to_string(),
                 models: models.normalized(),
             })
         }
@@ -94,30 +104,40 @@ fn apply_claude_owned_env(env: &mut Map<String, Value>, settings: &ClaudeProvide
                 }
             }
 
-            let normalized_models = models.normalized();
-            set_or_remove_optional(env, CLAUDE_ENV_MODEL, normalized_models.model.as_deref());
-            set_or_remove_optional(
-                env,
-                CLAUDE_ENV_SONNET_MODEL,
-                normalized_models.sonnet_model.as_deref(),
-            );
-            set_or_remove_optional(
-                env,
-                CLAUDE_ENV_OPUS_MODEL,
-                normalized_models.opus_model.as_deref(),
-            );
-            set_or_remove_optional(
-                env,
-                CLAUDE_ENV_HAIKU_MODEL,
-                normalized_models.haiku_model.as_deref(),
-            );
-            set_or_remove_optional(
-                env,
-                CLAUDE_ENV_SMALL_FAST_MODEL,
-                normalized_models.small_fast_model.as_deref(),
-            );
+            apply_claude_models(env, models);
+        }
+        ClaudeProviderSettings::OfficialApiKey { api_key, models } => {
+            remove_key(env, CLAUDE_ENV_BASE_URL);
+            remove_key(env, CLAUDE_ENV_AUTH_TOKEN);
+            set_string_in_place(env, CLAUDE_ENV_API_KEY, api_key.clone());
+            apply_claude_models(env, models);
         }
     }
+}
+
+fn apply_claude_models(env: &mut Map<String, Value>, models: &ClaudeModelConfig) {
+    let normalized_models = models.normalized();
+    set_or_remove_optional(env, CLAUDE_ENV_MODEL, normalized_models.model.as_deref());
+    set_or_remove_optional(
+        env,
+        CLAUDE_ENV_SONNET_MODEL,
+        normalized_models.sonnet_model.as_deref(),
+    );
+    set_or_remove_optional(
+        env,
+        CLAUDE_ENV_OPUS_MODEL,
+        normalized_models.opus_model.as_deref(),
+    );
+    set_or_remove_optional(
+        env,
+        CLAUDE_ENV_HAIKU_MODEL,
+        normalized_models.haiku_model.as_deref(),
+    );
+    set_or_remove_optional(
+        env,
+        CLAUDE_ENV_SMALL_FAST_MODEL,
+        normalized_models.small_fast_model.as_deref(),
+    );
 }
 
 fn set_or_remove_optional(env: &mut Map<String, Value>, key: &str, value: Option<&str>) {

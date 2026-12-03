@@ -1,22 +1,29 @@
 import { useCallback, useEffect, useState } from "react";
 import { AlertCircle, ArrowLeftRight, FolderOpen, Plus, X } from "lucide-react";
 
-import { AddProviderModal } from "@/components/AddProviderModal";
+import { DeleteProviderDialog } from "@/components/DeleteProviderDialog";
 import { ProviderCard } from "@/components/ProviderCard";
+import { ProviderFormModal } from "@/components/ProviderFormModal";
 import {
   addProvider,
+  deleteProvider,
+  duplicateProvider,
   formatInvokeError,
   getTargetAgentSnapshot,
   switchProvider,
+  updateProvider,
 } from "@/lib/ipc";
 import type {
   CreateProviderInput,
   Provider,
   TargetAgent,
   TargetAgentSnapshot,
+  UpdateProviderInput,
 } from "@/types/provider";
 
 const ACTIVE_AGENT: TargetAgent = "claude_code";
+const ACTIVE_DELETE_GUARD_MESSAGE =
+  "无法删除当前生效的 Provider，请先切换至其他 Provider 后再删除";
 
 export default function App() {
   const [snapshot, setSnapshot] = useState<TargetAgentSnapshot | null>(null);
@@ -24,10 +31,16 @@ export default function App() {
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [noticeMessage, setNoticeMessage] = useState<string | null>(null);
   const [switchingId, setSwitchingId] = useState<string | null>(null);
+  const [duplicatingId, setDuplicatingId] = useState<string | null>(null);
 
-  const [isAddModalOpen, setIsAddModalOpen] = useState(false);
+  const [isFormModalOpen, setIsFormModalOpen] = useState(false);
+  const [editingProvider, setEditingProvider] = useState<Provider | null>(null);
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [modalError, setModalError] = useState<string | null>(null);
+
+  const [deletingProvider, setDeletingProvider] = useState<Provider | null>(null);
+  const [isDeleting, setIsDeleting] = useState(false);
+  const [deleteError, setDeleteError] = useState<string | null>(null);
 
   const loadSnapshot = useCallback(async () => {
     setLoading(true);
@@ -46,19 +59,105 @@ export default function App() {
     void loadSnapshot();
   }, [loadSnapshot]);
 
-  const handleAddProvider = async (input: CreateProviderInput) => {
+  const handleOpenAddModal = () => {
+    setEditingProvider(null);
+    setModalError(null);
+    setIsFormModalOpen(true);
+  };
+
+  const handleOpenEditModal = (provider: Provider) => {
+    setEditingProvider(provider);
+    setModalError(null);
+    setIsFormModalOpen(true);
+  };
+
+  const handleCloseFormModal = () => {
+    setIsFormModalOpen(false);
+    setEditingProvider(null);
+    setModalError(null);
+  };
+
+  const handleCreateProvider = async (input: CreateProviderInput) => {
     setIsSubmitting(true);
     setModalError(null);
     try {
       const updated = await addProvider(input);
       setSnapshot(updated);
-      setIsAddModalOpen(false);
+      setIsFormModalOpen(false);
+      setEditingProvider(null);
+      setErrorMessage(null);
       setNoticeMessage(`已保存 Provider「${input.name}」`);
     } catch (err) {
       setModalError(formatInvokeError(err));
       throw err;
     } finally {
       setIsSubmitting(false);
+    }
+  };
+
+  const handleUpdateProvider = async (input: UpdateProviderInput) => {
+    const wasActive = snapshot?.active_provider_id === input.id;
+    setIsSubmitting(true);
+    setModalError(null);
+    try {
+      const updated = await updateProvider(input);
+      setSnapshot(updated);
+      setIsFormModalOpen(false);
+      setEditingProvider(null);
+      setErrorMessage(null);
+      setNoticeMessage(
+        wasActive
+          ? `已更新当前生效 Provider「${input.name}」并重新写入实时配置`
+          : `已更新 Provider「${input.name}」`,
+      );
+    } catch (err) {
+      setModalError(formatInvokeError(err));
+      throw err;
+    } finally {
+      setIsSubmitting(false);
+    }
+  };
+
+  const handleDuplicateProvider = async (provider: Provider) => {
+    const previousIds = new Set(snapshot?.providers.map((item) => item.id) ?? []);
+    setDuplicatingId(provider.id);
+    setErrorMessage(null);
+    setNoticeMessage(null);
+    try {
+      const updated = await duplicateProvider(ACTIVE_AGENT, provider.id);
+      const created = updated.providers.find((item) => !previousIds.has(item.id));
+      setSnapshot(updated);
+      setNoticeMessage(`已复制 Provider「${created?.name ?? provider.name}」`);
+    } catch (err) {
+      setErrorMessage(formatInvokeError(err));
+    } finally {
+      setDuplicatingId(null);
+    }
+  };
+
+  const handleRequestDeleteProvider = (provider: Provider) => {
+    if (snapshot?.active_provider_id === provider.id) {
+      setNoticeMessage(null);
+      setErrorMessage(ACTIVE_DELETE_GUARD_MESSAGE);
+      return;
+    }
+    setDeleteError(null);
+    setDeletingProvider(provider);
+  };
+
+  const handleConfirmDeleteProvider = async (provider: Provider) => {
+    setIsDeleting(true);
+    setDeleteError(null);
+    try {
+      const updated = await deleteProvider(ACTIVE_AGENT, provider.id);
+      setSnapshot(updated);
+      setDeletingProvider(null);
+      setErrorMessage(null);
+      setNoticeMessage(`已删除 Provider「${provider.name}」`);
+    } catch (err) {
+      setDeleteError(formatInvokeError(err));
+    } finally {
+      setIsDeleting(false);
     }
   };
 
@@ -77,6 +176,9 @@ export default function App() {
     }
   };
 
+  const isEditingActive =
+    editingProvider !== null && snapshot?.active_provider_id === editingProvider.id;
+
   return (
     <div className="min-h-screen bg-slate-50 text-slate-900 dark:bg-slate-950 dark:text-slate-100">
       <header className="border-b border-slate-200 bg-white/90 backdrop-blur-sm dark:border-slate-800 dark:bg-slate-900/90">
@@ -89,9 +191,7 @@ export default function App() {
               <h1 className="text-base font-semibold tracking-tight text-slate-900 dark:text-slate-100">
                 CC Switch Pure
               </h1>
-              <p className="text-xs text-slate-500 dark:text-slate-400">
-                极简离线配置切换器
-              </p>
+              <p className="text-xs text-slate-500 dark:text-slate-400">极简离线配置切换器</p>
             </div>
           </div>
 
@@ -112,10 +212,7 @@ export default function App() {
 
           <button
             type="button"
-            onClick={() => {
-              setModalError(null);
-              setIsAddModalOpen(true);
-            }}
+            onClick={handleOpenAddModal}
             className="inline-flex items-center gap-1.5 rounded-lg bg-indigo-600 px-3.5 py-2 text-sm font-medium text-white shadow-sm transition hover:bg-indigo-500"
           >
             <Plus className="h-4 w-4" aria-hidden="true" />
@@ -182,14 +279,12 @@ export default function App() {
               尚未添加 Claude Code Provider
             </h2>
             <p className="mx-auto mt-2 max-w-md text-sm text-slate-500 dark:text-slate-400">
-              添加一个第三方中转 Provider，即可一键安全切换连接配置，不影响 hooks、MCP 和插件设置。
+              添加一个第三方中转或官方 API Key Provider，即可一键安全切换连接配置，不影响
+              hooks、MCP 和插件设置。
             </p>
             <button
               type="button"
-              onClick={() => {
-                setModalError(null);
-                setIsAddModalOpen(true);
-              }}
+              onClick={handleOpenAddModal}
               className="mt-5 inline-flex items-center gap-1.5 rounded-lg bg-indigo-600 px-4 py-2 text-sm font-medium text-white shadow-sm transition hover:bg-indigo-500"
             >
               <Plus className="h-4 w-4" aria-hidden="true" />
@@ -204,22 +299,37 @@ export default function App() {
                 provider={provider}
                 isActive={provider.id === snapshot.active_provider_id}
                 isSwitching={switchingId === provider.id}
+                isDuplicating={duplicatingId === provider.id}
                 onSwitch={handleSwitchProvider}
+                onEdit={handleOpenEditModal}
+                onDuplicate={handleDuplicateProvider}
+                onDeleteRequest={handleRequestDeleteProvider}
               />
             ))}
           </section>
         )}
       </main>
 
-      <AddProviderModal
-        isOpen={isAddModalOpen}
+      <ProviderFormModal
+        isOpen={isFormModalOpen}
+        editingProvider={editingProvider}
+        isEditingActive={isEditingActive}
         isSubmitting={isSubmitting}
         submitError={modalError}
-        onClose={() => {
-          setIsAddModalOpen(false);
-          setModalError(null);
+        onClose={handleCloseFormModal}
+        onCreate={handleCreateProvider}
+        onUpdate={handleUpdateProvider}
+      />
+
+      <DeleteProviderDialog
+        provider={deletingProvider}
+        isDeleting={isDeleting}
+        deleteError={deleteError}
+        onCancel={() => {
+          setDeletingProvider(null);
+          setDeleteError(null);
         }}
-        onSubmit={handleAddProvider}
+        onConfirm={handleConfirmDeleteProvider}
       />
     </div>
   );

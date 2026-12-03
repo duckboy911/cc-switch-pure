@@ -8,6 +8,9 @@ pub enum CoreError {
     #[error("未找到指定的 Provider: {0}")]
     ProviderNotFound(String),
 
+    #[error("无法删除当前生效的 Provider，请先切换至其他 Provider 后再删除")]
+    CannotDeleteActiveProvider,
+
     #[error("当前版本暂不支持该目标代理: {0}")]
     UnsupportedTargetAgent(String),
 

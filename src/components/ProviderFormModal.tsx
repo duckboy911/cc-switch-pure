@@ -1,23 +1,35 @@
-import { useState, type FormEvent } from "react";
+import { useEffect, useState, type FormEvent } from "react";
 import { Eye, EyeOff, X } from "lucide-react";
 
 import {
   normalizeOptionalText,
-  validateClaudeRelayForm,
-  type ClaudeRelayFormErrors,
-  type ClaudeRelayFormValues,
+  validateClaudeProviderForm,
+  type ClaudeProviderFormErrors,
+  type ClaudeProviderFormValues,
 } from "@/lib/validation";
-import type { ClaudeAuthField, ClaudeModelConfig, CreateProviderInput } from "@/types/provider";
+import type {
+  ClaudeAuthField,
+  ClaudeModelConfig,
+  ClaudeProviderMode,
+  ClaudeProviderSettings,
+  CreateProviderInput,
+  Provider,
+  UpdateProviderInput,
+} from "@/types/provider";
 
-interface AddProviderModalProps {
+interface ProviderFormModalProps {
   isOpen: boolean;
+  editingProvider: Provider | null;
+  isEditingActive: boolean;
   isSubmitting: boolean;
   submitError: string | null;
   onClose: () => void;
-  onSubmit: (input: CreateProviderInput) => Promise<void>;
+  onCreate: (input: CreateProviderInput) => Promise<void>;
+  onUpdate: (input: UpdateProviderInput) => Promise<void>;
 }
 
-const INITIAL_VALUES: ClaudeRelayFormValues = {
+const INITIAL_VALUES: ClaudeProviderFormValues = {
+  mode: "third_party_relay",
   name: "",
   baseUrl: "",
   apiKey: "",
@@ -29,20 +41,138 @@ const INITIAL_VALUES: ClaudeRelayFormValues = {
   smallFastModel: "",
 };
 
-export function AddProviderModal({
+function formValuesFromProvider(provider: Provider | null): ClaudeProviderFormValues {
+  if (!provider) {
+    return INITIAL_VALUES;
+  }
+
+  const settings = provider.spec.settings;
+  const models = settings.models;
+
+  if (settings.mode === "official_api_key") {
+    return {
+      mode: "official_api_key",
+      name: provider.name,
+      baseUrl: "",
+      apiKey: settings.api_key,
+      authField: "anthropic_auth_token",
+      model: models.model ?? "",
+      sonnetModel: models.sonnet_model ?? "",
+      opusModel: models.opus_model ?? "",
+      haikuModel: models.haiku_model ?? "",
+      smallFastModel: models.small_fast_model ?? "",
+    };
+  }
+
+  return {
+    mode: "third_party_relay",
+    name: provider.name,
+    baseUrl: settings.base_url,
+    apiKey: settings.api_key,
+    authField: settings.auth_field,
+    model: models.model ?? "",
+    sonnetModel: models.sonnet_model ?? "",
+    opusModel: models.opus_model ?? "",
+    haikuModel: models.haiku_model ?? "",
+    smallFastModel: models.small_fast_model ?? "",
+  };
+}
+
+function buildModelsPayload(values: ClaudeProviderFormValues): ClaudeModelConfig {
+  const models: ClaudeModelConfig = {};
+  const model = normalizeOptionalText(values.model);
+  const sonnet = normalizeOptionalText(values.sonnetModel);
+  const opus = normalizeOptionalText(values.opusModel);
+  const haiku = normalizeOptionalText(values.haikuModel);
+  const smallFast = normalizeOptionalText(values.smallFastModel);
+
+  if (model) {
+    models.model = model;
+  }
+  if (sonnet) {
+    models.sonnet_model = sonnet;
+  }
+  if (opus) {
+    models.opus_model = opus;
+  }
+  if (haiku) {
+    models.haiku_model = haiku;
+  }
+  if (smallFast) {
+    models.small_fast_model = smallFast;
+  }
+
+  return models;
+}
+
+function buildSettingsPayload(values: ClaudeProviderFormValues): ClaudeProviderSettings {
+  const models = buildModelsPayload(values);
+  if (values.mode === "official_api_key") {
+    return {
+      mode: "official_api_key",
+      api_key: values.apiKey.trim(),
+      models,
+    };
+  }
+
+  return {
+    mode: "third_party_relay",
+    base_url: values.baseUrl.trim(),
+    api_key: values.apiKey.trim(),
+    auth_field: values.authField,
+    models,
+  };
+}
+
+export function ProviderFormModal({
   isOpen,
+  editingProvider,
+  isEditingActive,
   isSubmitting,
   submitError,
   onClose,
-  onSubmit,
-}: AddProviderModalProps) {
-  const [values, setValues] = useState<ClaudeRelayFormValues>(INITIAL_VALUES);
-  const [errors, setErrors] = useState<ClaudeRelayFormErrors>({});
+  onCreate,
+  onUpdate,
+}: ProviderFormModalProps) {
+  const [values, setValues] = useState<ClaudeProviderFormValues>(() =>
+    formValuesFromProvider(editingProvider),
+  );
+  const [errors, setErrors] = useState<ClaudeProviderFormErrors>({});
   const [showApiKey, setShowApiKey] = useState(false);
+
+  useEffect(() => {
+    if (isOpen) {
+      setValues(formValuesFromProvider(editingProvider));
+      setErrors({});
+      setShowApiKey(false);
+    }
+  }, [isOpen, editingProvider]);
 
   if (!isOpen) {
     return null;
   }
+
+  const isEditMode = editingProvider !== null;
+  const dialogTitle = isEditMode ? "编辑 Claude Code Provider" : "添加 Claude Code Provider";
+  const subtitle = isEditMode
+    ? isEditingActive
+      ? "当前为生效 Provider，保存后将立即更新实时配置中的受管字段"
+      : "仅更新本地保存的配置，不会修改当前实时配置"
+    : "仅保存至本地，切换时才会写入实时配置";
+
+  const handleModeChange = (nextMode: ClaudeProviderMode) => {
+    setValues((prev) => ({ ...prev, mode: nextMode }));
+    if (nextMode === "official_api_key") {
+      setErrors((prev) => {
+        if (!prev.baseUrl) {
+          return prev;
+        }
+        const next = { ...prev };
+        delete next.baseUrl;
+        return next;
+      });
+    }
+  };
 
   const handleClose = () => {
     setValues(INITIAL_VALUES);
@@ -53,56 +183,35 @@ export function AddProviderModal({
 
   const handleSubmit = async (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
-    const validationErrors = validateClaudeRelayForm(values);
+    const validationErrors = validateClaudeProviderForm(values);
     if (Object.keys(validationErrors).length > 0) {
       setErrors(validationErrors);
       return;
     }
 
     setErrors({});
-    const models: ClaudeModelConfig = {};
-    const model = normalizeOptionalText(values.model);
-    const sonnet = normalizeOptionalText(values.sonnetModel);
-    const opus = normalizeOptionalText(values.opusModel);
-    const haiku = normalizeOptionalText(values.haikuModel);
-    const smallFast = normalizeOptionalText(values.smallFastModel);
-
-    if (model) {
-      models.model = model;
-    }
-    if (sonnet) {
-      models.sonnet_model = sonnet;
-    }
-    if (opus) {
-      models.opus_model = opus;
-    }
-    if (haiku) {
-      models.haiku_model = haiku;
-    }
-    if (smallFast) {
-      models.small_fast_model = smallFast;
-    }
-
-    const payload: CreateProviderInput = {
-      name: values.name.trim(),
-      spec: {
-        target_agent: "claude_code",
-        settings: {
-          mode: "third_party_relay",
-          base_url: values.baseUrl.trim(),
-          api_key: values.apiKey.trim(),
-          auth_field: values.authField,
-          models,
-        },
-      },
+    const spec = {
+      target_agent: "claude_code" as const,
+      settings: buildSettingsPayload(values),
     };
 
     try {
-      await onSubmit(payload);
+      if (editingProvider) {
+        await onUpdate({
+          id: editingProvider.id,
+          name: values.name.trim(),
+          spec,
+        });
+      } else {
+        await onCreate({
+          name: values.name.trim(),
+          spec,
+        });
+      }
       setValues(INITIAL_VALUES);
       setShowApiKey(false);
     } catch {
-      // Backend error is surfaced through submitError prop.
+      // Backend error is surfaced through submitError prop; preserve user edits.
     }
   };
 
@@ -111,20 +220,18 @@ export function AddProviderModal({
       <div
         role="dialog"
         aria-modal="true"
-        aria-labelledby="add-provider-modal-title"
+        aria-labelledby="provider-form-modal-title"
         className="max-h-[90vh] w-full max-w-lg overflow-y-auto rounded-2xl border border-slate-200 bg-white p-6 shadow-xl dark:border-slate-800 dark:bg-slate-900"
       >
         <div className="mb-4 flex items-center justify-between">
           <div>
             <h2
-              id="add-provider-modal-title"
+              id="provider-form-modal-title"
               className="text-lg font-semibold text-slate-900 dark:text-slate-100"
             >
-              添加 Claude Code Provider
+              {dialogTitle}
             </h2>
-            <p className="mt-0.5 text-xs text-slate-500 dark:text-slate-400">
-              当前模式：第三方中转（仅保存至本地，切换时才会写入实时配置）
-            </p>
+            <p className="mt-0.5 text-xs text-slate-500 dark:text-slate-400">{subtitle}</p>
           </div>
           <button
             type="button"
@@ -147,6 +254,50 @@ export function AddProviderModal({
 
         <form onSubmit={handleSubmit} noValidate className="space-y-4">
           <div>
+            <span className="mb-1.5 block text-sm font-medium text-slate-700 dark:text-slate-300">
+              连接模式
+            </span>
+            <div
+              role="radiogroup"
+              aria-label="连接模式"
+              className="grid grid-cols-2 gap-2 rounded-xl bg-slate-100 p-1 dark:bg-slate-800"
+            >
+              <button
+                type="button"
+                role="radio"
+                aria-checked={values.mode === "third_party_relay"}
+                onClick={() => handleModeChange("third_party_relay")}
+                className={`rounded-lg px-3 py-2 text-sm font-medium transition ${
+                  values.mode === "third_party_relay"
+                    ? "bg-white text-indigo-700 shadow-sm dark:bg-slate-950 dark:text-indigo-300"
+                    : "text-slate-600 hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-100"
+                }`}
+              >
+                第三方中转
+              </button>
+              <button
+                type="button"
+                role="radio"
+                aria-checked={values.mode === "official_api_key"}
+                onClick={() => handleModeChange("official_api_key")}
+                className={`rounded-lg px-3 py-2 text-sm font-medium transition ${
+                  values.mode === "official_api_key"
+                    ? "bg-white text-amber-700 shadow-sm dark:bg-slate-950 dark:text-amber-300"
+                    : "text-slate-600 hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-100"
+                }`}
+              >
+                官方 API Key
+              </button>
+            </div>
+            {values.mode === "official_api_key" && (
+              <p className="mt-2 rounded-lg border border-amber-200 bg-amber-50/70 px-3 py-2 text-xs text-amber-800 dark:border-amber-900/60 dark:bg-amber-950/30 dark:text-amber-300">
+                官方直连模式将写入 ANTHROPIC_API_KEY，并自动清除 ANTHROPIC_BASE_URL 与
+                ANTHROPIC_AUTH_TOKEN。
+              </p>
+            )}
+          </div>
+
+          <div>
             <label
               htmlFor="provider-name"
               className="mb-1 block text-sm font-medium text-slate-700 dark:text-slate-300"
@@ -158,7 +309,9 @@ export function AddProviderModal({
               type="text"
               value={values.name}
               onChange={(e) => setValues((prev) => ({ ...prev, name: e.target.value }))}
-              placeholder="例如：主力中转站"
+              placeholder={
+                values.mode === "official_api_key" ? "例如：Anthropic 官方" : "例如：主力中转站"
+              }
               className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900 focus:border-indigo-500 focus:outline-none focus:ring-2 focus:ring-indigo-500/20 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
             />
             {errors.name && (
@@ -166,25 +319,27 @@ export function AddProviderModal({
             )}
           </div>
 
-          <div>
-            <label
-              htmlFor="provider-base-url"
-              className="mb-1 block text-sm font-medium text-slate-700 dark:text-slate-300"
-            >
-              接口地址 (Base URL)
-            </label>
-            <input
-              id="provider-base-url"
-              type="url"
-              value={values.baseUrl}
-              onChange={(e) => setValues((prev) => ({ ...prev, baseUrl: e.target.value }))}
-              placeholder="https://api.example.com"
-              className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 font-mono text-sm text-slate-900 focus:border-indigo-500 focus:outline-none focus:ring-2 focus:ring-indigo-500/20 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
-            />
-            {errors.baseUrl && (
-              <p className="mt-1 text-xs text-rose-600 dark:text-rose-400">{errors.baseUrl}</p>
-            )}
-          </div>
+          {values.mode === "third_party_relay" && (
+            <div>
+              <label
+                htmlFor="provider-base-url"
+                className="mb-1 block text-sm font-medium text-slate-700 dark:text-slate-300"
+              >
+                接口地址 (Base URL)
+              </label>
+              <input
+                id="provider-base-url"
+                type="url"
+                value={values.baseUrl}
+                onChange={(e) => setValues((prev) => ({ ...prev, baseUrl: e.target.value }))}
+                placeholder="https://api.example.com"
+                className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 font-mono text-sm text-slate-900 focus:border-indigo-500 focus:outline-none focus:ring-2 focus:ring-indigo-500/20 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+              />
+              {errors.baseUrl && (
+                <p className="mt-1 text-xs text-rose-600 dark:text-rose-400">{errors.baseUrl}</p>
+              )}
+            </div>
+          )}
 
           <div>
             <label
@@ -221,28 +376,30 @@ export function AddProviderModal({
             )}
           </div>
 
-          <div>
-            <label
-              htmlFor="provider-auth-field"
-              className="mb-1 block text-sm font-medium text-slate-700 dark:text-slate-300"
-            >
-              鉴权字段
-            </label>
-            <select
-              id="provider-auth-field"
-              value={values.authField}
-              onChange={(e) =>
-                setValues((prev) => ({
-                  ...prev,
-                  authField: e.target.value as ClaudeAuthField,
-                }))
-              }
-              className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 font-mono text-sm text-slate-900 focus:border-indigo-500 focus:outline-none focus:ring-2 focus:ring-indigo-500/20 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
-            >
-              <option value="anthropic_auth_token">ANTHROPIC_AUTH_TOKEN（默认）</option>
-              <option value="anthropic_api_key">ANTHROPIC_API_KEY</option>
-            </select>
-          </div>
+          {values.mode === "third_party_relay" && (
+            <div>
+              <label
+                htmlFor="provider-auth-field"
+                className="mb-1 block text-sm font-medium text-slate-700 dark:text-slate-300"
+              >
+                鉴权字段
+              </label>
+              <select
+                id="provider-auth-field"
+                value={values.authField}
+                onChange={(e) =>
+                  setValues((prev) => ({
+                    ...prev,
+                    authField: e.target.value as ClaudeAuthField,
+                  }))
+                }
+                className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 font-mono text-sm text-slate-900 focus:border-indigo-500 focus:outline-none focus:ring-2 focus:ring-indigo-500/20 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+              >
+                <option value="anthropic_auth_token">ANTHROPIC_AUTH_TOKEN（默认）</option>
+                <option value="anthropic_api_key">ANTHROPIC_API_KEY</option>
+              </select>
+            </div>
+          )}
 
           <div>
             <label

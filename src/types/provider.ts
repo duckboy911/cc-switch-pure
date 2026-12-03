@@ -2,6 +2,8 @@ export type TargetAgent = "claude_code" | "codex";
 
 export type ClaudeAuthField = "anthropic_auth_token" | "anthropic_api_key";
 
+export type ClaudeProviderMode = "third_party_relay" | "official_api_key";
+
 export interface ClaudeModelConfig {
   model?: string;
   sonnet_model?: string;
@@ -18,7 +20,15 @@ export interface ClaudeThirdPartyRelaySettings {
   models: ClaudeModelConfig;
 }
 
-export type ClaudeProviderSettings = ClaudeThirdPartyRelaySettings;
+export interface ClaudeOfficialApiKeySettings {
+  mode: "official_api_key";
+  api_key: string;
+  models: ClaudeModelConfig;
+}
+
+export type ClaudeProviderSettings =
+  | ClaudeThirdPartyRelaySettings
+  | ClaudeOfficialApiKeySettings;
 
 export interface ClaudeProviderSpec {
   target_agent: "claude_code";
@@ -34,6 +44,12 @@ export interface Provider {
 }
 
 export interface CreateProviderInput {
+  name: string;
+  spec: ProviderSpec;
+}
+
+export interface UpdateProviderInput {
+  id: string;
   name: string;
   spec: ProviderSpec;
 }

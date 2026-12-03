@@ -1,8 +1,11 @@
-export interface ClaudeRelayFormValues {
+import type { ClaudeAuthField, ClaudeProviderMode } from "@/types/provider";
+
+export interface ClaudeProviderFormValues {
+  mode: ClaudeProviderMode;
   name: string;
   baseUrl: string;
   apiKey: string;
-  authField: "anthropic_auth_token" | "anthropic_api_key";
+  authField: ClaudeAuthField;
   model: string;
   sonnetModel: string;
   opusModel: string;
@@ -10,7 +13,7 @@ export interface ClaudeRelayFormValues {
   smallFastModel: string;
 }
 
-export interface ClaudeRelayFormErrors {
+export interface ClaudeProviderFormErrors {
   name?: string;
   baseUrl?: string;
   apiKey?: string;
@@ -25,23 +28,25 @@ export function isValidHttpUrl(raw: string): boolean {
     const parsed = new URL(trimmed);
     return (
       (parsed.protocol === "http:" || parsed.protocol === "https:") &&
-      parsed.hostname.length > 0
+      parsed.hostname.length > 0 &&
+      !parsed.hostname.startsWith(".") &&
+      !parsed.hostname.endsWith(".")
     );
   } catch {
     return false;
   }
 }
 
-export function validateClaudeRelayForm(
-  values: ClaudeRelayFormValues,
-): ClaudeRelayFormErrors {
-  const errors: ClaudeRelayFormErrors = {};
+export function validateClaudeProviderForm(
+  values: ClaudeProviderFormValues,
+): ClaudeProviderFormErrors {
+  const errors: ClaudeProviderFormErrors = {};
 
   if (!values.name.trim()) {
     errors.name = "请输入 Provider 名称";
   }
 
-  if (!isValidHttpUrl(values.baseUrl)) {
+  if (values.mode === "third_party_relay" && !isValidHttpUrl(values.baseUrl)) {
     errors.baseUrl = "请输入有效的 HTTP(S) 接口地址";
   }
 
