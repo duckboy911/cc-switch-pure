@@ -1,5 +1,7 @@
 import { useEffect, useRef, useState } from "react";
-import { AlertCircle, ArrowLeftRight, FolderOpen, Plus, RefreshCw, X } from "lucide-react";
+import { AlertCircle, FolderOpen, Plus, RefreshCw, X } from "lucide-react";
+
+import { AppLogo } from "@/components/AppLogo";
 
 import { DeleteProviderDialog } from "@/components/DeleteProviderDialog";
 import { ExportWarningDialog } from "@/components/ExportWarningDialog";
@@ -377,9 +379,7 @@ export default function App() {
       <header className="border-b border-slate-200 bg-white/90 backdrop-blur-sm dark:border-slate-800 dark:bg-slate-900/90">
         <div className="mx-auto flex max-w-4xl flex-wrap items-center justify-between gap-3 px-6 py-4">
           <div className="flex items-center gap-3">
-            <div className="flex h-9 w-9 items-center justify-center rounded-xl bg-indigo-600 text-white shadow-sm">
-              <ArrowLeftRight className="h-5 w-5" aria-hidden="true" />
-            </div>
+            <AppLogo className="h-9 w-9 shrink-0 drop-shadow-sm" />
             <div>
               <h1 className="text-base font-semibold tracking-tight text-slate-900 dark:text-slate-100">
                 CC Switch Pure
