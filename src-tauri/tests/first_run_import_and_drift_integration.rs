@@ -435,7 +435,7 @@ fn first_run_handles_missing_empty_oauth_only_and_unparseable_live_configs_grace
     const OAUTH_ONLY_AUTH: &[u8] =
         b"{\"auth_mode\":\"chatgpt\",\"tokens\":{\"access_token\":\"eyJ-oauth\"}}";
     const BROKEN_AUTH: &[u8] = b"{broken auth json";
-    let codex_cases: [(Option<&[u8]>, Option<&[u8]>); 4] = [
+    let codex_cases = [
         (Some(BROKEN_TOML), Some(IGNORED_AUTH)),
         (Some(NON_OWNED_TOML), None),
         (Some(PLAIN_TOML), Some(OAUTH_ONLY_AUTH)),

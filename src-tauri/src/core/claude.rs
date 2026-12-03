@@ -209,7 +209,10 @@ fn expected_claude_owned_env(
                 (CLAUDE_ENV_SONNET_MODEL, normalized_models.sonnet_model),
                 (CLAUDE_ENV_OPUS_MODEL, normalized_models.opus_model),
                 (CLAUDE_ENV_HAIKU_MODEL, normalized_models.haiku_model),
-                (CLAUDE_ENV_SMALL_FAST_MODEL, normalized_models.small_fast_model),
+                (
+                    CLAUDE_ENV_SMALL_FAST_MODEL,
+                    normalized_models.small_fast_model,
+                ),
             ]
         }
         ClaudeProviderSettings::OfficialApiKey { api_key, models } => {
@@ -222,7 +225,10 @@ fn expected_claude_owned_env(
                 (CLAUDE_ENV_SONNET_MODEL, normalized_models.sonnet_model),
                 (CLAUDE_ENV_OPUS_MODEL, normalized_models.opus_model),
                 (CLAUDE_ENV_HAIKU_MODEL, normalized_models.haiku_model),
-                (CLAUDE_ENV_SMALL_FAST_MODEL, normalized_models.small_fast_model),
+                (
+                    CLAUDE_ENV_SMALL_FAST_MODEL,
+                    normalized_models.small_fast_model,
+                ),
             ]
         }
     }
