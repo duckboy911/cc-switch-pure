@@ -49,11 +49,39 @@ impl ClaudeModelConfig {
     }
 }
 
-fn normalize_optional(value: Option<&str>) -> Option<String> {
+pub(crate) fn normalize_optional(value: Option<&str>) -> Option<String> {
     value
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_string)
+}
+
+pub const DEFAULT_CODEX_WIRE_API: &str = "responses";
+
+fn default_codex_wire_api() -> String {
+    DEFAULT_CODEX_WIRE_API.to_string()
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "mode", rename_all = "snake_case")]
+pub enum CodexProviderSettings {
+    ThirdPartyRelay {
+        base_url: String,
+        api_key: String,
+        #[serde(default = "default_codex_wire_api")]
+        wire_api: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        model: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        model_reasoning_effort: Option<String>,
+    },
+    OfficialApiKey {
+        api_key: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        model: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        model_reasoning_effort: Option<String>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -77,12 +105,14 @@ pub enum ClaudeProviderSettings {
 #[serde(tag = "target_agent", content = "settings", rename_all = "snake_case")]
 pub enum ProviderSpec {
     ClaudeCode(ClaudeProviderSettings),
+    Codex(CodexProviderSettings),
 }
 
 impl ProviderSpec {
     pub fn target_agent(&self) -> TargetAgent {
         match self {
             Self::ClaudeCode(_) => TargetAgent::ClaudeCode,
+            Self::Codex(_) => TargetAgent::Codex,
         }
     }
 }

@@ -13,6 +13,12 @@ pub enum WriteOutcome {
     Unchanged,
 }
 
+pub fn read_live_config(target: &Path) -> Result<Option<Vec<u8>>, CoreError> {
+    let resolved = resolve_symlink_target(target)
+        .map_err(|err| io_err("解析实时配置路径失败", target, err))?;
+    read_current(&resolved)
+}
+
 pub fn safe_write_live_config<F>(
     target: &Path,
     backup_dir: &Path,

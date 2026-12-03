@@ -1,4 +1,5 @@
 pub mod claude;
+pub mod codex;
 pub mod domain;
 pub mod error;
 pub mod fs_atomic;
@@ -9,8 +10,9 @@ pub mod service;
 pub mod store;
 
 pub use domain::{
-    ClaudeAuthField, ClaudeModelConfig, ClaudeProviderSettings, CreateProviderInput, Provider,
-    ProviderSpec, TargetAgent, TargetAgentSnapshot, UpdateProviderInput,
+    ClaudeAuthField, ClaudeModelConfig, ClaudeProviderSettings, CodexProviderSettings,
+    CreateProviderInput, Provider, ProviderSpec, TargetAgent, TargetAgentSnapshot,
+    UpdateProviderInput, DEFAULT_CODEX_WIRE_API,
 };
 pub use error::CoreError;
 pub use paths::EnvironmentPaths;
