@@ -268,7 +268,8 @@ export function ProviderCard({
 
       {hasDrift && configDrift && (
         <div
-          role="status"
+          role="region"
+          aria-label="配置漂移提醒"
           data-testid="config-drift-banner"
           className="mt-3 flex flex-col gap-2.5 rounded-lg border border-amber-200 bg-amber-50/90 px-3.5 py-2.5 text-xs text-amber-900 dark:border-amber-900/70 dark:bg-amber-950/50 dark:text-amber-200 sm:flex-row sm:items-center sm:justify-between"
         >

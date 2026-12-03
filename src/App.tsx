@@ -2,8 +2,18 @@ import { useEffect, useRef, useState } from "react";
 import { AlertCircle, ArrowLeftRight, FolderOpen, Plus, RefreshCw, X } from "lucide-react";
 
 import { DeleteProviderDialog } from "@/components/DeleteProviderDialog";
+import { ExportWarningDialog } from "@/components/ExportWarningDialog";
+import { ImportExportActions } from "@/components/ImportExportActions";
 import { ProviderCard } from "@/components/ProviderCard";
 import { ProviderFormModal } from "@/components/ProviderFormModal";
+import {
+  exportProvidersToPath,
+  formatExportSuccessMessage,
+  formatImportSuccessMessage,
+  importProvidersFromPath,
+  selectExportFilePath,
+  selectImportFilePath,
+} from "@/lib/exportImport";
 import {
   addProvider,
   deleteProvider,
@@ -40,8 +50,6 @@ export default function App() {
   const [duplicatingId, setDuplicatingId] = useState<string | null>(null);
   const [isRefreshing, setIsRefreshing] = useState(false);
   const [isReapplying, setIsReapplying] = useState(false);
-  const activeAgentRef = useRef<TargetAgent>(activeAgent);
-  activeAgentRef.current = activeAgent;
 
   const [isFormModalOpen, setIsFormModalOpen] = useState(false);
   const [editingProvider, setEditingProvider] = useState<Provider | null>(null);
@@ -51,6 +59,13 @@ export default function App() {
   const [deletingProvider, setDeletingProvider] = useState<Provider | null>(null);
   const [isDeleting, setIsDeleting] = useState(false);
   const [deleteError, setDeleteError] = useState<string | null>(null);
+
+  const [isExportDialogOpen, setIsExportDialogOpen] = useState(false);
+  const [isExporting, setIsExporting] = useState(false);
+  const [isImporting, setIsImporting] = useState(false);
+
+  const activeAgentRef = useRef<TargetAgent>(activeAgent);
+  activeAgentRef.current = activeAgent;
 
   useEffect(() => {
     let cancelled = false;
@@ -90,6 +105,7 @@ export default function App() {
     setModalError(null);
     setDeletingProvider(null);
     setDeleteError(null);
+    setIsExportDialogOpen(false);
     setSwitchingId(null);
     setDuplicatingId(null);
     setIsRefreshing(false);
@@ -276,6 +292,63 @@ export default function App() {
     }
   };
 
+  const handleRequestExport = () => {
+    setIsExportDialogOpen(true);
+  };
+
+  const handleConfirmExport = async () => {
+    if (isExporting || isImporting) {
+      return;
+    }
+    setIsExporting(true);
+    try {
+      const selectedPath = await selectExportFilePath();
+      if (!selectedPath) {
+        setIsExportDialogOpen(false);
+        return;
+      }
+      const result = await exportProvidersToPath(selectedPath);
+      setIsExportDialogOpen(false);
+      setErrorMessage(null);
+      setNoticeMessage(formatExportSuccessMessage(result));
+    } catch (err) {
+      setIsExportDialogOpen(false);
+      setNoticeMessage(null);
+      setErrorMessage(formatInvokeError(err));
+    } finally {
+      setIsExporting(false);
+    }
+  };
+
+  const handleRequestImport = async () => {
+    if (isExporting || isImporting) {
+      return;
+    }
+    setIsImporting(true);
+    const agentAtStart = activeAgent;
+    try {
+      const selectedPath = await selectImportFilePath();
+      if (!selectedPath) {
+        return;
+      }
+      setErrorMessage(null);
+      setNoticeMessage(null);
+      const result = await importProvidersFromPath(selectedPath);
+      if (result.imported_count > 0) {
+        const refreshed = await getTargetAgentSnapshot(agentAtStart);
+        if (activeAgentRef.current === agentAtStart && refreshed.target_agent === agentAtStart) {
+          setSnapshot(refreshed);
+        }
+      }
+      setNoticeMessage(formatImportSuccessMessage(result));
+    } catch (err) {
+      setNoticeMessage(null);
+      setErrorMessage(formatInvokeError(err));
+    } finally {
+      setIsImporting(false);
+    }
+  };
+
   const isEditingActive =
     editingProvider !== null && snapshot?.active_provider_id === editingProvider.id;
   const activeAgentLabel = activeAgent === "claude_code" ? "Claude Code" : "Codex";
@@ -287,7 +360,7 @@ export default function App() {
   return (
     <div className="min-h-screen bg-slate-50 text-slate-900 dark:bg-slate-950 dark:text-slate-100">
       <header className="border-b border-slate-200 bg-white/90 backdrop-blur-sm dark:border-slate-800 dark:bg-slate-900/90">
-        <div className="mx-auto flex max-w-4xl items-center justify-between gap-4 px-6 py-4">
+        <div className="mx-auto flex max-w-4xl flex-wrap items-center justify-between gap-3 px-6 py-4">
           <div className="flex items-center gap-3">
             <div className="flex h-9 w-9 items-center justify-center rounded-xl bg-indigo-600 text-white shadow-sm">
               <ArrowLeftRight className="h-5 w-5" aria-hidden="true" />
@@ -326,14 +399,22 @@ export default function App() {
             })}
           </nav>
 
-          <button
-            type="button"
-            onClick={handleOpenAddModal}
-            className="inline-flex items-center gap-1.5 rounded-lg bg-indigo-600 px-3.5 py-2 text-sm font-medium text-white shadow-sm transition hover:bg-indigo-500"
-          >
-            <Plus className="h-4 w-4" aria-hidden="true" />
-            添加 Provider
-          </button>
+          <div className="flex items-center gap-2">
+            <ImportExportActions
+              isExporting={isExporting}
+              isImporting={isImporting}
+              onRequestImport={() => void handleRequestImport()}
+              onRequestExport={handleRequestExport}
+            />
+            <button
+              type="button"
+              onClick={handleOpenAddModal}
+              className="inline-flex items-center gap-1.5 rounded-lg bg-indigo-600 px-3.5 py-2 text-sm font-medium text-white shadow-sm transition hover:bg-indigo-500"
+            >
+              <Plus className="h-4 w-4" aria-hidden="true" />
+              添加 Provider
+            </button>
+          </div>
         </div>
       </header>
 
@@ -466,6 +547,13 @@ export default function App() {
           setDeleteError(null);
         }}
         onConfirm={handleConfirmDeleteProvider}
+      />
+
+      <ExportWarningDialog
+        isOpen={isExportDialogOpen}
+        isExporting={isExporting}
+        onCancel={() => setIsExportDialogOpen(false)}
+        onConfirm={handleConfirmExport}
       />
     </div>
   );
