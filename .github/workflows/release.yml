@@ -102,12 +102,12 @@ jobs:
               "${assets[@]}" \
               --repo "${GITHUB_REPOSITORY}" \
               --title "CC Switch Pure ${TAG}" \
-              --generate-notes \
+              --notes "" \
               --prerelease
           else
             gh release create "${TAG}" \
               "${assets[@]}" \
               --repo "${GITHUB_REPOSITORY}" \
               --title "CC Switch Pure ${TAG}" \
-              --generate-notes
+              --notes ""
           fi
