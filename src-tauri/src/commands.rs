@@ -72,3 +72,14 @@ pub fn switch_provider(
         .switch_provider(target_agent, &provider_id)
         .map_err(|err| err.to_string())
 }
+
+#[tauri::command]
+pub fn reapply_active_provider(
+    state: State<'_, AppState>,
+    target_agent: TargetAgent,
+) -> Result<TargetAgentSnapshot, String> {
+    state
+        .service
+        .reapply_active_provider(target_agent)
+        .map_err(|err| err.to_string())
+}

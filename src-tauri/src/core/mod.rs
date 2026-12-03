@@ -10,8 +10,8 @@ pub mod service;
 pub mod store;
 
 pub use domain::{
-    ClaudeAuthField, ClaudeModelConfig, ClaudeProviderSettings, CodexProviderSettings,
-    CreateProviderInput, Provider, ProviderSpec, TargetAgent, TargetAgentSnapshot,
+    ClaudeAuthField, ClaudeModelConfig, ClaudeProviderSettings, CodexProviderSettings, ConfigDrift,
+    ConfigDriftKind, CreateProviderInput, Provider, ProviderSpec, TargetAgent, TargetAgentSnapshot,
     UpdateProviderInput, DEFAULT_CODEX_WIRE_API,
 };
 pub use error::CoreError;

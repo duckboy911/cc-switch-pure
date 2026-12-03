@@ -1,19 +1,33 @@
-import { CheckCircle2, Copy, Cpu, Globe, KeyRound, Pencil, Trash2 } from "lucide-react";
+import {
+  AlertTriangle,
+  CheckCircle2,
+  Copy,
+  Cpu,
+  Globe,
+  KeyRound,
+  Pencil,
+  RotateCcw,
+  Trash2,
+} from "lucide-react";
 
 import { maskApiKey } from "@/lib/masking";
 import type {
   ClaudeAuthField,
   ClaudeModelConfig,
   CodexProviderSettings,
+  ConfigDrift,
   Provider,
 } from "@/types/provider";
 
 interface ProviderCardProps {
   provider: Provider;
   isActive: boolean;
+  configDrift: ConfigDrift | null;
   isSwitching: boolean;
   isDuplicating: boolean;
+  isReapplying: boolean;
   onSwitch: (provider: Provider) => void;
+  onReapply: () => void;
   onEdit: (provider: Provider) => void;
   onDuplicate: (provider: Provider) => void;
   onDeleteRequest: (provider: Provider) => void;
@@ -104,22 +118,28 @@ function describeProvider(provider: Provider): CardPresentation {
 export function ProviderCard({
   provider,
   isActive,
+  configDrift,
   isSwitching,
   isDuplicating,
+  isReapplying,
   onSwitch,
+  onReapply,
   onEdit,
   onDuplicate,
   onDeleteRequest,
 }: ProviderCardProps) {
   const presentation = describeProvider(provider);
+  const hasDrift = isActive && configDrift !== null;
 
   return (
     <article
       data-testid={`provider-card-${provider.id}`}
       className={`rounded-xl border p-4 transition-colors ${
-        isActive
-          ? "border-emerald-500/70 bg-emerald-50/50 dark:border-emerald-500/50 dark:bg-emerald-950/20"
-          : "border-slate-200 bg-white hover:border-slate-300 dark:border-slate-800 dark:bg-slate-900 dark:hover:border-slate-700"
+        hasDrift
+          ? "border-amber-500/80 bg-amber-50/40 dark:border-amber-500/60 dark:bg-amber-950/20"
+          : isActive
+            ? "border-emerald-500/70 bg-emerald-50/50 dark:border-emerald-500/50 dark:bg-emerald-950/20"
+            : "border-slate-200 bg-white hover:border-slate-300 dark:border-slate-800 dark:bg-slate-900 dark:hover:border-slate-700"
       }`}
     >
       <div className="flex items-start justify-between gap-4">
@@ -141,6 +161,12 @@ export function ProviderCard({
               <span className="inline-flex items-center gap-1 rounded-full bg-emerald-100 px-2 py-0.5 text-xs font-medium text-emerald-700 dark:bg-emerald-950 dark:text-emerald-300">
                 <CheckCircle2 className="h-3.5 w-3.5" aria-hidden="true" />
                 当前生效
+              </span>
+            )}
+            {hasDrift && (
+              <span className="inline-flex items-center gap-1 rounded-full bg-amber-100 px-2 py-0.5 text-xs font-medium text-amber-800 dark:bg-amber-950 dark:text-amber-300">
+                <AlertTriangle className="h-3.5 w-3.5" aria-hidden="true" />
+                检测到外部修改
               </span>
             )}
           </div>
@@ -239,6 +265,43 @@ export function ProviderCard({
           </div>
         </div>
       </div>
+
+      {hasDrift && configDrift && (
+        <div
+          role="status"
+          data-testid="config-drift-banner"
+          className="mt-3 flex flex-col gap-2.5 rounded-lg border border-amber-200 bg-amber-50/90 px-3.5 py-2.5 text-xs text-amber-900 dark:border-amber-900/70 dark:bg-amber-950/50 dark:text-amber-200 sm:flex-row sm:items-center sm:justify-between"
+        >
+          <div className="min-w-0 space-y-1">
+            <p className="font-medium">{configDrift.summary}</p>
+            <p className="text-amber-800/90 dark:text-amber-300/90">
+              本地保存的 Provider 配置不会被外部修改覆盖；可一键重新应用受管字段。
+            </p>
+            {configDrift.changed_fields.length > 0 && (
+              <div className="flex flex-wrap items-center gap-1.5 pt-0.5">
+                <span className="text-amber-700 dark:text-amber-300">差异字段：</span>
+                {configDrift.changed_fields.map((field) => (
+                  <span
+                    key={field}
+                    className="rounded bg-amber-100 px-1.5 py-0.5 font-mono text-[11px] text-amber-900 dark:bg-amber-900/60 dark:text-amber-200"
+                  >
+                    {field}
+                  </span>
+                ))}
+              </div>
+            )}
+          </div>
+          <button
+            type="button"
+            disabled={isReapplying}
+            onClick={onReapply}
+            className="inline-flex shrink-0 items-center justify-center gap-1.5 rounded-lg bg-amber-600 px-3 py-1.5 text-xs font-medium text-white shadow-sm transition hover:bg-amber-500 disabled:cursor-not-allowed disabled:opacity-50"
+          >
+            <RotateCcw className="h-3.5 w-3.5" aria-hidden="true" />
+            {isReapplying ? "应用中..." : "重新应用"}
+          </button>
+        </div>
+      )}
     </article>
   );
 }

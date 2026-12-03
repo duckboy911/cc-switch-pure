@@ -1,5 +1,5 @@
-import { useEffect, useState } from "react";
-import { AlertCircle, ArrowLeftRight, FolderOpen, Plus, X } from "lucide-react";
+import { useEffect, useRef, useState } from "react";
+import { AlertCircle, ArrowLeftRight, FolderOpen, Plus, RefreshCw, X } from "lucide-react";
 
 import { DeleteProviderDialog } from "@/components/DeleteProviderDialog";
 import { ProviderCard } from "@/components/ProviderCard";
@@ -10,6 +10,7 @@ import {
   duplicateProvider,
   formatInvokeError,
   getTargetAgentSnapshot,
+  reapplyActiveProvider,
   switchProvider,
   updateProvider,
 } from "@/lib/ipc";
@@ -37,6 +38,10 @@ export default function App() {
   const [noticeMessage, setNoticeMessage] = useState<string | null>(null);
   const [switchingId, setSwitchingId] = useState<string | null>(null);
   const [duplicatingId, setDuplicatingId] = useState<string | null>(null);
+  const [isRefreshing, setIsRefreshing] = useState(false);
+  const [isReapplying, setIsReapplying] = useState(false);
+  const activeAgentRef = useRef<TargetAgent>(activeAgent);
+  activeAgentRef.current = activeAgent;
 
   const [isFormModalOpen, setIsFormModalOpen] = useState(false);
   const [editingProvider, setEditingProvider] = useState<Provider | null>(null);
@@ -87,7 +92,58 @@ export default function App() {
     setDeleteError(null);
     setSwitchingId(null);
     setDuplicatingId(null);
+    setIsRefreshing(false);
+    setIsReapplying(false);
     setActiveAgent(nextAgent);
+  };
+
+  const handleRefreshSnapshot = async () => {
+    const requestedAgent = activeAgent;
+    setIsRefreshing(true);
+    setErrorMessage(null);
+    try {
+      const next = await getTargetAgentSnapshot(requestedAgent);
+      if (activeAgentRef.current === requestedAgent) {
+        setSnapshot(next);
+      }
+    } catch (err) {
+      if (activeAgentRef.current === requestedAgent) {
+        setErrorMessage(formatInvokeError(err));
+      }
+    } finally {
+      if (activeAgentRef.current === requestedAgent) {
+        setIsRefreshing(false);
+      }
+    }
+  };
+
+  const handleReapplyActiveProvider = async () => {
+    const requestedAgent = activeAgent;
+    const activeName = snapshot?.providers.find(
+      (item) => item.id === snapshot.active_provider_id,
+    )?.name;
+    setIsReapplying(true);
+    setErrorMessage(null);
+    setNoticeMessage(null);
+    try {
+      const updated = await reapplyActiveProvider(requestedAgent);
+      if (activeAgentRef.current === requestedAgent) {
+        setSnapshot(updated);
+        setNoticeMessage(
+          activeName
+            ? `已重新应用「${activeName}」的受管字段`
+            : "已重新应用当前生效 Provider 的受管字段",
+        );
+      }
+    } catch (err) {
+      if (activeAgentRef.current === requestedAgent) {
+        setErrorMessage(formatInvokeError(err));
+      }
+    } finally {
+      if (activeAgentRef.current === requestedAgent) {
+        setIsReapplying(false);
+      }
+    }
   };
 
   const handleOpenAddModal = () => {
@@ -283,12 +339,26 @@ export default function App() {
 
       <main className="mx-auto max-w-4xl space-y-4 px-6 py-6">
         {snapshot && (
-          <div className="flex items-center gap-2 rounded-lg border border-slate-200 bg-white px-3.5 py-2 text-xs text-slate-600 dark:border-slate-800 dark:bg-slate-900 dark:text-slate-400">
-            <FolderOpen className="h-4 w-4 shrink-0 text-slate-400" aria-hidden="true" />
-            <span className="shrink-0">实时配置：</span>
-            <span className="truncate font-mono text-slate-800 dark:text-slate-200">
-              {snapshot.live_config_path}
-            </span>
+          <div className="flex items-center justify-between gap-3 rounded-lg border border-slate-200 bg-white px-3.5 py-2 text-xs text-slate-600 dark:border-slate-800 dark:bg-slate-900 dark:text-slate-400">
+            <div className="flex min-w-0 items-center gap-2">
+              <FolderOpen className="h-4 w-4 shrink-0 text-slate-400" aria-hidden="true" />
+              <span className="shrink-0">实时配置：</span>
+              <span className="truncate font-mono text-slate-800 dark:text-slate-200">
+                {snapshot.live_config_path}
+              </span>
+            </div>
+            <button
+              type="button"
+              disabled={isRefreshing || loading}
+              onClick={() => void handleRefreshSnapshot()}
+              className="inline-flex shrink-0 items-center gap-1 rounded-md border border-slate-200 bg-slate-50 px-2.5 py-1 text-xs font-medium text-slate-700 transition hover:bg-slate-100 disabled:cursor-not-allowed disabled:opacity-50 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200 dark:hover:bg-slate-700"
+            >
+              <RefreshCw
+                className={`h-3.5 w-3.5 ${isRefreshing ? "animate-spin" : ""}`}
+                aria-hidden="true"
+              />
+              {isRefreshing ? "刷新中..." : "刷新状态"}
+            </button>
           </div>
         )}
 
@@ -352,19 +422,25 @@ export default function App() {
           </section>
         ) : (
           <section aria-label="Provider 列表" className="space-y-3">
-            {snapshot?.providers.map((provider) => (
-              <ProviderCard
-                key={provider.id}
-                provider={provider}
-                isActive={provider.id === snapshot.active_provider_id}
-                isSwitching={switchingId === provider.id}
-                isDuplicating={duplicatingId === provider.id}
-                onSwitch={handleSwitchProvider}
-                onEdit={handleOpenEditModal}
-                onDuplicate={handleDuplicateProvider}
-                onDeleteRequest={handleRequestDeleteProvider}
-              />
-            ))}
+            {snapshot?.providers.map((provider) => {
+              const isActive = provider.id === snapshot.active_provider_id;
+              return (
+                <ProviderCard
+                  key={provider.id}
+                  provider={provider}
+                  isActive={isActive}
+                  configDrift={isActive ? snapshot.config_drift : null}
+                  isSwitching={switchingId === provider.id}
+                  isDuplicating={duplicatingId === provider.id}
+                  isReapplying={isReapplying}
+                  onSwitch={handleSwitchProvider}
+                  onReapply={() => void handleReapplyActiveProvider()}
+                  onEdit={handleOpenEditModal}
+                  onDuplicate={handleDuplicateProvider}
+                  onDeleteRequest={handleRequestDeleteProvider}
+                />
+              );
+            })}
           </section>
         )}
       </main>

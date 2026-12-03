@@ -83,9 +83,21 @@ export interface UpdateProviderInput {
   spec: ProviderSpec;
 }
 
+export type ConfigDriftKind =
+  | "owned_fields_mismatch"
+  | "live_config_missing"
+  | "live_config_unreadable";
+
+export interface ConfigDrift {
+  kind: ConfigDriftKind;
+  summary: string;
+  changed_fields: string[];
+}
+
 export interface TargetAgentSnapshot {
   target_agent: TargetAgent;
   live_config_path: string;
   active_provider_id: string | null;
   providers: Provider[];
+  config_drift: ConfigDrift | null;
 }

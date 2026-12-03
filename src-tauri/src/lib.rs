@@ -23,6 +23,7 @@ pub fn run() {
             commands::duplicate_provider,
             commands::delete_provider,
             commands::switch_provider,
+            commands::reapply_active_provider,
         ])
         .run(tauri::generate_context!())
         .expect("启动 CC Switch Pure 失败");

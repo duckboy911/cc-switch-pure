@@ -11,6 +11,9 @@ pub enum CoreError {
     #[error("无法删除当前生效的 Provider，请先切换至其他 Provider 后再删除")]
     CannotDeleteActiveProvider,
 
+    #[error("当前没有生效的 {0} Provider，请先选择一个 Provider 进行切换")]
+    NoActiveProvider(String),
+
     #[error("当前版本暂不支持该目标代理: {0}")]
     UnsupportedTargetAgent(String),
 

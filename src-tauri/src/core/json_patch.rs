@@ -92,6 +92,35 @@ pub fn remove_key(map: &mut Map<String, Value>, key: &str) {
     map.shift_remove(key);
 }
 
+pub(crate) fn parse_json_object_optional(
+    path: &Path,
+    current: Option<&[u8]>,
+) -> Result<Option<Map<String, Value>>, CoreError> {
+    let Some(bytes) = current else {
+        return Ok(None);
+    };
+
+    let text = decode_utf8(path, bytes)?;
+    let body = text.strip_prefix('\u{feff}').unwrap_or(text);
+    if body.trim().is_empty() {
+        return Ok(Some(Map::new()));
+    }
+
+    let parsed: Value = serde_json::from_str(body).map_err(|err| CoreError::LiveConfigParse {
+        path: path.display().to_string(),
+        line: err.line(),
+        column: err.column(),
+        message: err.to_string(),
+    })?;
+    match parsed {
+        Value::Object(map) => Ok(Some(map)),
+        _ => Err(CoreError::LiveConfigShape {
+            path: path.display().to_string(),
+            message: "JSON 根节点必须是对象".to_string(),
+        }),
+    }
+}
+
 pub(crate) fn decode_utf8<'a>(path: &Path, bytes: &'a [u8]) -> Result<&'a str, CoreError> {
     std::str::from_utf8(bytes).map_err(|err| {
         let valid_prefix = std::str::from_utf8(&bytes[..err.valid_up_to()]).unwrap_or("");
