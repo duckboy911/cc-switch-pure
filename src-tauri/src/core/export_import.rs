@@ -112,7 +112,8 @@ pub fn parse_and_validate_export_json(raw_json: &str) -> Result<Vec<Provider>, C
 
     let version = parse_schema_version(root)?;
     if version != EXPORT_SCHEMA_VERSION {
-        let msg = format!("不支持的导出文件版本: {version}（当前支持版本 {EXPORT_SCHEMA_VERSION}）");
+        let msg =
+            format!("不支持的导出文件版本: {version}（当前支持版本 {EXPORT_SCHEMA_VERSION}）");
         return Err(CoreError::Validation(msg));
     }
 
