@@ -1,6 +1,11 @@
 [package]
 name = "cc-switch-pure"
 version = "0.1.0"
+description = "Minimal offline API provider switcher for Claude Code and Codex"
+authors = ["CC Switch Pure Contributors"]
+license = "MIT"
+repository = "https://github.com/duckboy911/cc-switch-pure"
+homepage = "https://github.com/duckboy911/cc-switch-pure"
 edition = "2021"
 rust-version = "1.85.0"
 

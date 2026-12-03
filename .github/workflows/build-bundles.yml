@@ -1,0 +1,212 @@
+name: Build Bundles
+
+on:
+  workflow_call:
+    inputs:
+      version:
+        description: "Optional version label for packaged assets (defaults to tag name or v<tauri.conf.json version>)"
+        required: false
+        default: ""
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  bundle-linux:
+    name: Bundle (Linux x86_64 .deb & .AppImage)
+    runs-on: ubuntu-22.04
+    env:
+      CARGO_TERM_COLOR: always
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Tauri Linux bundling dependencies
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential pkg-config curl wget file patchelf \
+            libssl-dev libxdo-dev xdg-utils \
+            libgtk-3-dev librsvg2-dev libayatana-appindicator3-dev \
+            libwebkit2gtk-4.1-dev libsoup-3.0-dev
+
+      - uses: pnpm/action-setup@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri -> target
+          prefix-key: v1-bundle
+
+      - name: Install frontend dependencies
+        run: |
+          if [ -f pnpm-lock.yaml ]; then
+            pnpm install --frozen-lockfile
+          else
+            pnpm install
+          fi
+
+      - name: Build Linux bundles (.deb and .AppImage)
+        env:
+          # Exclude Ubuntu 22.04 display-stack libs from AppImage so newer distros use host libs.
+          LINUXDEPLOY_EXCLUDED_LIBRARIES: "libwayland-*.so*;libXcursor.so*;libxkbcommon.so*"
+          APPIMAGE_EXTRACT_AND_RUN: "1"
+        run: pnpm tauri build --bundles deb,appimage
+
+      - name: Collect and verify Linux bundle artifacts
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          mkdir -p release-assets
+
+          if [ -n "${INPUT_VERSION}" ]; then
+            VERSION="${INPUT_VERSION//\//-}"
+          elif [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            VERSION="${GITHUB_REF_NAME}"
+          else
+            PKG_VERSION="$(node -p "require('./src-tauri/tauri.conf.json').version")"
+            VERSION="v${PKG_VERSION}"
+          fi
+
+          DEB_PATH="$(find src-tauri/target/release/bundle/deb -maxdepth 2 -type f -name '*.deb' | head -n 1 || true)"
+          APPIMAGE_PATH="$(find src-tauri/target/release/bundle/appimage -maxdepth 2 -type f -name '*.AppImage' | head -n 1 || true)"
+
+          if [ -z "${DEB_PATH}" ] || [ ! -s "${DEB_PATH}" ]; then
+            echo "::error::Missing or empty Linux .deb bundle under src-tauri/target/release/bundle/deb"
+            exit 1
+          fi
+          if [ -z "${APPIMAGE_PATH}" ] || [ ! -s "${APPIMAGE_PATH}" ]; then
+            echo "::error::Missing or empty Linux .AppImage bundle under src-tauri/target/release/bundle/appimage"
+            exit 1
+          fi
+
+          DEB_OUT="release-assets/CC-Switch-Pure-${VERSION}-Linux-x86_64.deb"
+          APPIMAGE_OUT="release-assets/CC-Switch-Pure-${VERSION}-Linux-x86_64.AppImage"
+
+          cp "${DEB_PATH}" "${DEB_OUT}"
+          cp "${APPIMAGE_PATH}" "${APPIMAGE_OUT}"
+          chmod +x "${APPIMAGE_OUT}"
+
+          test -s "${DEB_OUT}"
+          test -s "${APPIMAGE_OUT}"
+          ls -lh release-assets/
+
+      - name: Upload Linux bundle artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: cc-switch-pure-linux-x86_64
+          path: release-assets/*
+          if-no-files-found: error
+
+  bundle-windows:
+    name: Bundle (Windows x86_64 .msi & -Portable.zip)
+    runs-on: windows-latest
+    env:
+      CARGO_TERM_COLOR: always
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Exclude cargo and target from Windows Defender
+        shell: pwsh
+        run: |
+          try {
+            Add-MpPreference -ExclusionPath "$env:GITHUB_WORKSPACE\src-tauri\target" -ErrorAction SilentlyContinue
+            Add-MpPreference -ExclusionPath "$env:USERPROFILE\.cargo" -ErrorAction SilentlyContinue
+          } catch {
+            Write-Host "Skipping Defender exclusions: $_"
+          }
+
+      - uses: pnpm/action-setup@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri -> target
+          prefix-key: v1-bundle
+
+      - name: Install frontend dependencies
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if (Test-Path 'pnpm-lock.yaml') {
+            pnpm install --frozen-lockfile
+          } else {
+            pnpm install
+          }
+
+      - name: Build Windows MSI bundle
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          pnpm tauri build --bundles msi
+
+      - name: Collect MSI and package Portable zip
+        shell: pwsh
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          New-Item -ItemType Directory -Force -Path 'release-assets' | Out-Null
+
+          if (-not [string]::IsNullOrWhiteSpace($env:INPUT_VERSION)) {
+            $VERSION = $env:INPUT_VERSION -replace '/', '-'
+          } elseif ($env:GITHUB_REF -like 'refs/tags/v*') {
+            $VERSION = $env:GITHUB_REF_NAME
+          } else {
+            $pkgVersion = (Get-Content -Raw 'src-tauri/tauri.conf.json' | ConvertFrom-Json).version
+            $VERSION = "v$pkgVersion"
+          }
+
+          $msi = Get-ChildItem -Path 'src-tauri/target/release/bundle/msi' -Filter '*.msi' -File -ErrorAction SilentlyContinue | Select-Object -First 1
+          if ($null -eq $msi -or $msi.Length -le 0) {
+            throw 'Missing or empty Windows .msi bundle under src-tauri/target/release/bundle/msi'
+          }
+
+          $msiOut = "release-assets/CC-Switch-Pure-$VERSION-Windows-x86_64.msi"
+          Copy-Item -Path $msi.FullName -Destination $msiOut -Force
+
+          $exeCandidates = @(
+            'src-tauri/target/release/cc-switch-pure.exe',
+            'src-tauri/target/x86_64-pc-windows-msvc/release/cc-switch-pure.exe'
+          )
+          $exePath = $exeCandidates | Where-Object { Test-Path $_ } | Select-Object -First 1
+          if ($null -eq $exePath) {
+            throw 'Missing built Windows executable cc-switch-pure.exe'
+          }
+
+          # Portable archive intentionally contains only the standalone executable (no portable.ini),
+          # sharing the standard user data directory (~/.cc-switch-pure/) per ADR-0002.
+          $portableDir = 'release-assets/CC-Switch-Pure-Portable'
+          New-Item -ItemType Directory -Force -Path $portableDir | Out-Null
+          Copy-Item -Path $exePath -Destination (Join-Path $portableDir 'cc-switch-pure.exe') -Force
+
+          $zipOut = "release-assets/CC-Switch-Pure-$VERSION-Windows-x86_64-Portable.zip"
+          Compress-Archive -Path "$portableDir/*" -DestinationPath $zipOut -Force
+          Remove-Item -Recurse -Force $portableDir
+
+          foreach ($artifact in @($msiOut, $zipOut)) {
+            if (-not (Test-Path $artifact) -or (Get-Item $artifact).Length -le 0) {
+              throw "Expected non-empty release asset: $artifact"
+            }
+          }
+
+          Get-ChildItem -Path 'release-assets' | Format-Table Name, Length -AutoSize
+
+      - name: Upload Windows bundle artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: cc-switch-pure-windows-x86_64
+          path: release-assets/*
+          if-no-files-found: error

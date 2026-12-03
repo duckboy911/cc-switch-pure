@@ -1,6 +1,8 @@
 {
   "name": "cc-switch-pure",
   "version": "0.1.0",
+  "description": "Minimal offline API provider switcher for Claude Code and Codex",
+  "license": "MIT",
   "private": true,
   "type": "module",
   "packageManager": "pnpm@10.12.3",
