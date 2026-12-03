@@ -8,6 +8,8 @@ pub enum TargetAgent {
 }
 
 impl TargetAgent {
+    pub const ALL: [Self; 2] = [Self::ClaudeCode, Self::Codex];
+
     pub fn as_label(self) -> &'static str {
         match self {
             Self::ClaudeCode => "Claude Code",
@@ -158,6 +160,48 @@ pub struct ConfigDrift {
     pub summary: String,
     #[serde(default)]
     pub changed_fields: Vec<String>,
+}
+
+impl ConfigDrift {
+    pub fn unreadable(summary: impl Into<String>) -> Self {
+        Self {
+            kind: ConfigDriftKind::LiveConfigUnreadable,
+            summary: summary.into(),
+            changed_fields: Vec::new(),
+        }
+    }
+}
+
+pub(crate) fn next_unique_name(
+    providers: &[Provider],
+    target_agent: TargetAgent,
+    base_name: &str,
+    tag: &str,
+    try_base_first: bool,
+) -> String {
+    if try_base_first && !has_provider_name(providers, target_agent, base_name) {
+        return base_name.to_string();
+    }
+
+    let first_candidate = format!("{base_name} ({tag})");
+    if !has_provider_name(providers, target_agent, &first_candidate) {
+        return first_candidate;
+    }
+
+    let mut suffix = 2usize;
+    loop {
+        let candidate = format!("{base_name} ({tag} {suffix})");
+        if !has_provider_name(providers, target_agent, &candidate) {
+            return candidate;
+        }
+        suffix += 1;
+    }
+}
+
+fn has_provider_name(providers: &[Provider], target_agent: TargetAgent, name: &str) -> bool {
+    providers
+        .iter()
+        .any(|p| p.target_agent() == target_agent && p.name == name)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

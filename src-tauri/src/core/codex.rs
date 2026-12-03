@@ -3,14 +3,15 @@ use std::path::Path;
 use serde_json::{Map, Value as JsonValue};
 use toml_edit::{DocumentMut, InlineTable, Item, Table, Value as TomlValue};
 
-use super::claude::is_valid_http_url;
 use super::domain::{
     normalize_optional, CodexProviderSettings, ConfigDrift, ConfigDriftKind, DEFAULT_CODEX_WIRE_API,
 };
 use super::error::CoreError;
 use super::json_patch::{
-    decode_utf8, parse_json_object_optional, patch_json_object, set_string_in_place,
+    decode_utf8, get_non_empty_json_string, parse_json_object_optional, patch_json_object,
+    set_string_in_place,
 };
+use super::validation::is_valid_http_url;
 
 pub const CODEX_KEY_MODEL_PROVIDER: &str = "model_provider";
 pub const CODEX_KEY_MODEL: &str = "model";
@@ -265,14 +266,6 @@ fn parse_scanned_wire_api(raw: Option<&str>) -> Option<String> {
     }
 }
 
-fn get_non_empty_json_string(map: &Map<String, JsonValue>, key: &str) -> Option<String> {
-    map.get(key)
-        .and_then(JsonValue::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_string)
-}
-
 pub fn detect_codex_config_drift(
     config_path: &Path,
     config_result: Result<Option<Vec<u8>>, CoreError>,
@@ -301,7 +294,7 @@ pub fn detect_codex_config_drift(
             Ok((doc, _)) => doc,
             Err(_) => {
                 let msg = "检测到 config.toml 语法错误，无法对齐当前 Provider";
-                return Some(unreadable_codex_drift(msg));
+                return Some(ConfigDrift::unreadable(msg));
             }
         },
         Ok(None) => {
@@ -319,7 +312,7 @@ pub fn detect_codex_config_drift(
         }
         Err(_) => {
             let msg = "检测到 config.toml 无法读取，无法对齐当前 Provider";
-            return Some(unreadable_codex_drift(msg));
+            return Some(ConfigDrift::unreadable(msg));
         }
     };
 
@@ -342,7 +335,7 @@ pub fn detect_codex_config_drift(
 
     let Ok(providers_table) = get_model_providers_table(&doc) else {
         let msg = "检测到 config.toml 中 model_providers 无效，无法对齐当前 Provider";
-        return Some(unreadable_codex_drift(msg));
+        return Some(ConfigDrift::unreadable(msg));
     };
 
     let early_drift = match settings {
@@ -409,7 +402,7 @@ fn collect_codex_relay_drift(
             Ok(sub) => sub,
             Err(()) => {
                 let msg = "检测到 model_providers.custom 结构无效，无法对齐当前 Provider";
-                return Some(unreadable_codex_drift(msg));
+                return Some(ConfigDrift::unreadable(msg));
             }
         },
         None => None,
@@ -475,14 +468,14 @@ fn collect_codex_official_drift(
         }
         Err(_) => {
             let msg = "检测到 Codex auth.json 无法读取，无法对齐当前 Provider";
-            return Some(unreadable_codex_drift(msg));
+            return Some(ConfigDrift::unreadable(msg));
         }
     };
 
     let parsed_auth = parse_json_object_optional(auth_path, Some(&auth_bytes));
     let Ok(Some(auth_map)) = parsed_auth else {
         let msg = "检测到 Codex auth.json 语法或结构无效，无法对齐当前 Provider";
-        return Some(unreadable_codex_drift(msg));
+        return Some(ConfigDrift::unreadable(msg));
     };
     let actual_key = auth_map
         .get(CODEX_AUTH_OPENAI_API_KEY)
@@ -497,14 +490,6 @@ fn toml_optional_str_matches(item: Option<&Item>, expected: Option<&str>) -> boo
     match expected {
         Some(exp) => item.and_then(Item::as_str) == Some(exp),
         None => item.is_none(),
-    }
-}
-
-fn unreadable_codex_drift(summary: &str) -> ConfigDrift {
-    ConfigDrift {
-        kind: ConfigDriftKind::LiveConfigUnreadable,
-        summary: summary.to_string(),
-        changed_fields: Vec::new(),
     }
 }
 

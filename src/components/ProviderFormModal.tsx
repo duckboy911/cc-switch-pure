@@ -1,6 +1,7 @@
 import { useEffect, useState, type FormEvent } from "react";
 import { Eye, EyeOff, X } from "lucide-react";
 
+import { targetAgentLabel } from "@/lib/agent";
 import {
   normalizeOptionalText,
   validateClaudeProviderForm,
@@ -253,12 +254,12 @@ export function ProviderFormModal({
   const effectiveAgent: TargetAgent = editingProvider
     ? editingProvider.spec.target_agent
     : targetAgent;
-  const agentLabel = effectiveAgent === "claude_code" ? "Claude Code" : "Codex";
+  const agentLabel = targetAgentLabel(effectiveAgent);
   const isEditMode = editingProvider !== null;
   const dialogTitle = isEditMode ? `编辑 ${agentLabel} Provider` : `添加 ${agentLabel} Provider`;
   const subtitle = isEditMode
     ? isEditingActive
-      ? "当前为生效 Provider，保存后将立即更新实时配置中的受管字段"
+      ? "当前为生效 Provider，保存后将立即更新实时配置中的核心连接字段"
       : "仅更新本地保存的配置，不会修改当前实时配置"
     : "仅保存至本地，切换时才会写入实时配置";
 

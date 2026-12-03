@@ -50,26 +50,7 @@ where
                 indent,
             };
 
-            let map = if is_empty {
-                Map::new()
-            } else {
-                let parsed: Value =
-                    serde_json::from_str(body).map_err(|err| CoreError::LiveConfigParse {
-                        path: path.display().to_string(),
-                        line: err.line(),
-                        column: err.column(),
-                        message: err.to_string(),
-                    })?;
-                match parsed {
-                    Value::Object(map) => map,
-                    _ => {
-                        return Err(CoreError::LiveConfigShape {
-                            path: path.display().to_string(),
-                            message: "JSON 根节点必须是对象".to_string(),
-                        });
-                    }
-                }
-            };
+            let map = parse_json_object_body(path, body)?;
             (map, style)
         }
     };
@@ -92,6 +73,14 @@ pub fn remove_key(map: &mut Map<String, Value>, key: &str) {
     map.shift_remove(key);
 }
 
+pub(crate) fn get_non_empty_json_string(map: &Map<String, Value>, key: &str) -> Option<String> {
+    map.get(key)
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
 pub(crate) fn parse_json_object_optional(
     path: &Path,
     current: Option<&[u8]>,
@@ -102,8 +91,12 @@ pub(crate) fn parse_json_object_optional(
 
     let text = decode_utf8(path, bytes)?;
     let body = text.strip_prefix('\u{feff}').unwrap_or(text);
+    parse_json_object_body(path, body).map(Some)
+}
+
+fn parse_json_object_body(path: &Path, body: &str) -> Result<Map<String, Value>, CoreError> {
     if body.trim().is_empty() {
-        return Ok(Some(Map::new()));
+        return Ok(Map::new());
     }
 
     let parsed: Value = serde_json::from_str(body).map_err(|err| CoreError::LiveConfigParse {
@@ -113,7 +106,7 @@ pub(crate) fn parse_json_object_optional(
         message: err.to_string(),
     })?;
     match parsed {
-        Value::Object(map) => Ok(Some(map)),
+        Value::Object(map) => Ok(map),
         _ => Err(CoreError::LiveConfigShape {
             path: path.display().to_string(),
             message: "JSON 根节点必须是对象".to_string(),

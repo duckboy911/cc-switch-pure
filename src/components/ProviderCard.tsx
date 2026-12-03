@@ -276,7 +276,7 @@ export function ProviderCard({
           <div className="min-w-0 space-y-1">
             <p className="font-medium">{configDrift.summary}</p>
             <p className="text-amber-800/90 dark:text-amber-300/90">
-              本地保存的 Provider 配置不会被外部修改覆盖；可一键重新应用受管字段。
+              本地保存的 Provider 配置不会被外部修改覆盖；可一键重新应用核心连接字段。
             </p>
             {configDrift.changed_fields.length > 0 && (
               <div className="flex flex-wrap items-center gap-1.5 pt-0.5">

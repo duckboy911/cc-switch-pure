@@ -1,15 +1,29 @@
 use std::fs;
 use std::io::ErrorKind;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use super::error::CoreError;
 use super::fs_atomic::{atomic_write_private, resolve_symlink_target, sha256_hex, stage_write};
 
 const MAX_REPLANS: usize = 3;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CreatedBackupFiles {
+    pub marker_path: PathBuf,
+    pub snapshot_path: Option<PathBuf>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WrittenLiveConfig {
+    pub resolved_target: PathBuf,
+    pub previous_bytes: Option<Vec<u8>>,
+    pub written_digest: String,
+    pub created_backup: Option<CreatedBackupFiles>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum WriteOutcome {
-    Written,
+    Written(WrittenLiveConfig),
     Unchanged,
 }
 
@@ -22,19 +36,47 @@ pub fn read_live_config(target: &Path) -> Result<Option<Vec<u8>>, CoreError> {
 pub fn safe_write_live_config<F>(
     target: &Path,
     backup_dir: &Path,
-    private: bool,
     patch_fn: F,
 ) -> Result<WriteOutcome, CoreError>
 where
     F: Fn(Option<&[u8]>) -> Result<Vec<u8>, CoreError>,
 {
-    safe_write_live_config_with_hook(target, backup_dir, private, patch_fn, || {})
+    safe_write_live_config_with_hook(target, backup_dir, patch_fn, || {})
+}
+
+pub fn rollback_live_write(written: &WrittenLiveConfig) {
+    let Ok(current) = read_current(&written.resolved_target) else {
+        return;
+    };
+    let current_digest = current.as_deref().map(sha256_hex);
+    if current_digest.as_deref() != Some(written.written_digest.as_str()) {
+        // Another process modified the file concurrently after our write; do not clobber it.
+        return;
+    }
+
+    let restored = match &written.previous_bytes {
+        Some(bytes) => atomic_write_private(&written.resolved_target, bytes).is_ok(),
+        None => match fs::remove_file(&written.resolved_target) {
+            Ok(()) => true,
+            Err(err) if err.kind() == ErrorKind::NotFound => true,
+            Err(_) => false,
+        },
+    };
+
+    if restored {
+        cleanup_created_backup(written.created_backup.as_ref());
+    }
+}
+
+pub fn rollback_live_writes(written: &[WrittenLiveConfig]) {
+    for record in written.iter().rev() {
+        rollback_live_write(record);
+    }
 }
 
 fn safe_write_live_config_with_hook<F, H>(
     target: &Path,
     backup_dir: &Path,
-    private: bool,
     patch_fn: F,
     mut before_verify: H,
 ) -> Result<WriteOutcome, CoreError>
@@ -48,13 +90,13 @@ where
     let current = read_current(&resolved_target)?;
     let mut pre_digest = current.as_deref().map(sha256_hex);
     let planned = patch_fn(current.as_deref())?;
-    let planned_digest = sha256_hex(&planned);
+    let mut planned_digest = sha256_hex(&planned);
 
     if pre_digest.as_deref() == Some(planned_digest.as_str()) {
         return Ok(WriteOutcome::Unchanged);
     }
 
-    let mut staged = stage_write(&resolved_target, &planned, private)
+    let mut staged = stage_write(&resolved_target, &planned)
         .map_err(|err| io_err("写入临时配置文件失败", &resolved_target, err))?;
 
     let mut replans = 0usize;
@@ -64,11 +106,18 @@ where
         let fresh_digest = fresh.as_deref().map(sha256_hex);
 
         if fresh_digest == pre_digest {
-            ensure_first_write_backup(backup_dir, &resolved_target, fresh.as_deref())?;
-            staged
-                .commit()
-                .map_err(|err| io_err("原子替换实时配置文件失败", &resolved_target, err))?;
-            return Ok(WriteOutcome::Written);
+            let cur = fresh.as_deref();
+            let created_backup = ensure_first_write_backup(backup_dir, &resolved_target, cur)?;
+            if let Err(err) = staged.commit() {
+                cleanup_created_backup(created_backup.as_ref());
+                return Err(io_err("原子替换实时配置文件失败", &resolved_target, err));
+            }
+            return Ok(WriteOutcome::Written(WrittenLiveConfig {
+                resolved_target,
+                previous_bytes: fresh,
+                written_digest: planned_digest,
+                created_backup,
+            }));
         }
 
         replans += 1;
@@ -84,10 +133,11 @@ where
             return Ok(WriteOutcome::Unchanged);
         }
 
-        let next_staged = stage_write(&resolved_target, &next_planned, private)
+        let next_staged = stage_write(&resolved_target, &next_planned)
             .map_err(|err| io_err("重新生成临时配置文件失败", &resolved_target, err))?;
         staged = next_staged;
         pre_digest = fresh_digest;
+        planned_digest = next_digest;
     }
 }
 
@@ -103,7 +153,7 @@ fn ensure_first_write_backup(
     backup_dir: &Path,
     resolved_target: &Path,
     current: Option<&[u8]>,
-) -> Result<(), CoreError> {
+) -> Result<Option<CreatedBackupFiles>, CoreError> {
     let target_str = resolved_target.to_string_lossy();
     let key_hash = sha256_hex(target_str.as_bytes());
     let key12 = &key_hash[..12];
@@ -116,18 +166,41 @@ fn ensure_first_write_backup(
     let marker_path = backup_dir.join(format!("{key12}-{file_name}.source"));
 
     if marker_path.exists() {
-        return Ok(());
+        return Ok(None);
     }
 
-    if let Some(bytes) = current {
+    let created_snapshot = if let Some(bytes) = current {
         atomic_write_private(&snapshot_path, bytes)
             .map_err(|err| io_err("创建首次写入备份失败", &snapshot_path, err))?;
+        Some(snapshot_path)
+    } else {
+        None
+    };
+
+    if let Err(err) = atomic_write_private(&marker_path, target_str.as_bytes()) {
+        if let Some(snapshot) = &created_snapshot {
+            let _ = fs::remove_file(snapshot);
+        }
+        return Err(io_err("创建首次写入备份标记失败", &marker_path, err));
     }
 
-    atomic_write_private(&marker_path, target_str.as_bytes())
-        .map_err(|err| io_err("创建首次写入备份标记失败", &marker_path, err))?;
+    Ok(Some(CreatedBackupFiles {
+        marker_path,
+        snapshot_path: created_snapshot,
+    }))
+}
 
-    Ok(())
+fn cleanup_created_backup(created: Option<&CreatedBackupFiles>) {
+    let Some(backup) = created else {
+        return;
+    };
+    let _ = fs::remove_file(&backup.marker_path);
+    if let Some(snapshot_path) = &backup.snapshot_path {
+        let _ = fs::remove_file(snapshot_path);
+    }
+    if let Some(parent) = backup.marker_path.parent() {
+        let _ = fs::remove_dir(parent);
+    }
 }
 
 fn io_err(action: &str, path: &Path, err: std::io::Error) -> CoreError {
@@ -154,7 +227,6 @@ mod tests {
         let outcome = safe_write_live_config_with_hook(
             &live_path,
             &backup_dir,
-            true,
             |current| {
                 patch_json_object(&live_path, current, |root| {
                     set_string_in_place(root, "switched", "yes".to_string());
@@ -172,7 +244,11 @@ mod tests {
         )
         .expect("replan should succeed");
 
-        assert_eq!(outcome, WriteOutcome::Written);
+        let WriteOutcome::Written(record) = outcome else {
+            panic!("expected WriteOutcome::Written");
+        };
+        let expected_prev = b"{\n  \"hooks\": {\"initial\": true, \"concurrent\": true}\n}\n";
+        assert_eq!(record.previous_bytes.as_deref(), Some(&expected_prev[..]));
         let raw = fs::read_to_string(&live_path).expect("read result");
         let parsed: Value = serde_json::from_str(&raw).expect("parse result");
         assert_eq!(parsed["hooks"]["concurrent"], true);
@@ -190,7 +266,6 @@ mod tests {
         let err = safe_write_live_config_with_hook(
             &live_path,
             &backup_dir,
-            true,
             |current| {
                 patch_json_object(&live_path, current, |root| {
                     set_string_in_place(root, "switched", "yes".to_string());

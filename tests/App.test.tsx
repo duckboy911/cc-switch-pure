@@ -1,4 +1,4 @@
-import { render, screen, waitFor, within } from "@testing-library/react";
+import { act, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { invoke } from "@tauri-apps/api/core";
@@ -1148,7 +1148,7 @@ describe("CC Switch Pure — 首次导入、配置漂移检测与一键重新应
       expect(screen.queryByText("检测到外部修改")).not.toBeInTheDocument();
     });
     expect(screen.queryByRole("button", { name: "重新应用" })).not.toBeInTheDocument();
-    expect(screen.getByText("已重新应用「主力中转站」的受管字段")).toBeInTheDocument();
+    expect(screen.getByText("已重新应用「主力中转站」的核心连接字段")).toBeInTheDocument();
   });
 
   it("shows Codex Config Drift on tab switch, preserves drift if Reapply fails, and clears on retry", async () => {
@@ -1199,6 +1199,98 @@ describe("CC Switch Pure — 首次导入、配置漂移检测与一键重新应
     await waitFor(() => {
       expect(within(codexCard).queryByText("检测到外部修改")).not.toBeInTheDocument();
     });
-    expect(screen.getByText("已重新应用「OpenAI 官方」的受管字段")).toBeInTheDocument();
+    expect(screen.getByText("已重新应用「OpenAI 官方」的核心连接字段")).toBeInTheDocument();
+  });
+
+  it("ignores stale Switch and Duplicate snapshots when the user switches tabs mid-flight", async () => {
+    const user = userEvent.setup();
+    const claudeA = makeRelayProvider({
+      id: "claude-a",
+      name: "Claude 主力中转",
+      base_url: "https://claude-a.example.com",
+    });
+    const claudeB = makeRelayProvider({
+      id: "claude-b",
+      name: "Claude 备用中转",
+      base_url: "https://claude-b.example.com",
+    });
+    const claudeACopy = makeRelayProvider({
+      id: "claude-a-copy",
+      name: "Claude 主力中转 (副本)",
+      base_url: "https://claude-a.example.com",
+    });
+    const codexProvider = makeCodexRelayProvider({
+      id: "codex-1",
+      name: "Codex 专属中转",
+    });
+
+    // Case 1: In-flight Switch on Claude Code resolves after switching to Codex tab.
+    let resolveSwitch: ((snapshot: TargetAgentSnapshot) => void) | undefined;
+    const pendingSwitch = new Promise<TargetAgentSnapshot>((resolve) => {
+      resolveSwitch = resolve;
+    });
+
+    // Case 2: In-flight Duplicate on Claude Code resolves after switching to Codex tab.
+    let resolveDuplicate: ((snapshot: TargetAgentSnapshot) => void) | undefined;
+    const pendingDuplicate = new Promise<TargetAgentSnapshot>((resolve) => {
+      resolveDuplicate = resolve;
+    });
+
+    mockedInvoke
+      .mockResolvedValueOnce(makeSnapshot([claudeA, claudeB], "claude-a"))
+      .mockReturnValueOnce(pendingSwitch)
+      .mockResolvedValueOnce(makeCodexSnapshot([codexProvider], "codex-1"))
+      .mockResolvedValueOnce(makeSnapshot([claudeA, claudeB], "claude-b"))
+      .mockReturnValueOnce(pendingDuplicate)
+      .mockResolvedValueOnce(makeCodexSnapshot([codexProvider], "codex-1"));
+
+    render(<App />);
+    expect(await screen.findByText("Claude 备用中转")).toBeInTheDocument();
+
+    const claudeCardB = screen.getByTestId("provider-card-claude-b");
+    await user.click(within(claudeCardB).getByRole("button", { name: "切换" }));
+    expect(mockedInvoke).toHaveBeenNthCalledWith(2, "switch_provider", {
+      targetAgent: "claude_code",
+      providerId: "claude-b",
+    });
+
+    await user.click(screen.getByRole("tab", { name: "Codex" }));
+    expect(await screen.findByText("Codex 专属中转")).toBeInTheDocument();
+
+    await act(async () => {
+      resolveSwitch?.(makeSnapshot([claudeA, claudeB], "claude-b"));
+      await pendingSwitch;
+    });
+
+    expect(screen.getByRole("tab", { name: "Codex" })).toHaveAttribute("aria-selected", "true");
+    expect(screen.getByText("Codex 专属中转")).toBeInTheDocument();
+    expect(screen.getByText(/\/home\/dev\/\.codex\/config\.toml/)).toBeInTheDocument();
+    expect(screen.queryByText("Claude 备用中转")).not.toBeInTheDocument();
+    expect(screen.queryByText(/已切换至/)).not.toBeInTheDocument();
+
+    // Switch back to Claude Code, start Duplicate, then immediately switch to Codex tab.
+    await user.click(screen.getByRole("tab", { name: "Claude Code" }));
+    expect(await screen.findByText("Claude 主力中转")).toBeInTheDocument();
+
+    const claudeCardA = screen.getByTestId("provider-card-claude-a");
+    await user.click(within(claudeCardA).getByRole("button", { name: "复制" }));
+    expect(mockedInvoke).toHaveBeenNthCalledWith(5, "duplicate_provider", {
+      targetAgent: "claude_code",
+      providerId: "claude-a",
+    });
+
+    await user.click(screen.getByRole("tab", { name: "Codex" }));
+    expect(await screen.findByText("Codex 专属中转")).toBeInTheDocument();
+
+    await act(async () => {
+      resolveDuplicate?.(makeSnapshot([claudeA, claudeACopy, claudeB], "claude-b"));
+      await pendingDuplicate;
+    });
+
+    expect(screen.getByRole("tab", { name: "Codex" })).toHaveAttribute("aria-selected", "true");
+    expect(screen.getByText("Codex 专属中转")).toBeInTheDocument();
+    expect(screen.getByText(/\/home\/dev\/\.codex\/config\.toml/)).toBeInTheDocument();
+    expect(screen.queryByText("Claude 主力中转 (副本)")).not.toBeInTheDocument();
+    expect(screen.queryByText(/已复制 Provider/)).not.toBeInTheDocument();
   });
 });

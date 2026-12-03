@@ -1,11 +1,7 @@
-import type {
-  ClaudeAuthField,
-  ClaudeProviderMode,
-  CodexProviderMode,
-} from "@/types/provider";
+import type { ClaudeAuthField, ProviderMode } from "@/types/provider";
 
 export interface ClaudeProviderFormValues {
-  mode: ClaudeProviderMode;
+  mode: ProviderMode;
   name: string;
   baseUrl: string;
   apiKey: string;
@@ -18,7 +14,7 @@ export interface ClaudeProviderFormValues {
 }
 
 export interface CodexProviderFormValues {
-  mode: CodexProviderMode;
+  mode: ProviderMode;
   name: string;
   baseUrl: string;
   apiKey: string;
@@ -33,9 +29,6 @@ export interface ProviderFormErrors {
   apiKey?: string;
   wireApi?: string;
 }
-
-export type ClaudeProviderFormErrors = ProviderFormErrors;
-export type CodexProviderFormErrors = ProviderFormErrors;
 
 export function isValidHttpUrl(raw: string): boolean {
   const trimmed = raw.trim();
@@ -57,8 +50,8 @@ export function isValidHttpUrl(raw: string): boolean {
 
 export function validateClaudeProviderForm(
   values: ClaudeProviderFormValues,
-): ClaudeProviderFormErrors {
-  const errors: ClaudeProviderFormErrors = {};
+): ProviderFormErrors {
+  const errors: ProviderFormErrors = {};
 
   if (!values.name.trim()) {
     errors.name = "请输入 Provider 名称";
@@ -77,8 +70,8 @@ export function validateClaudeProviderForm(
 
 export function validateCodexProviderForm(
   values: CodexProviderFormValues,
-): CodexProviderFormErrors {
-  const errors: CodexProviderFormErrors = {};
+): ProviderFormErrors {
+  const errors: ProviderFormErrors = {};
 
   if (!values.name.trim()) {
     errors.name = "请输入 Provider 名称";

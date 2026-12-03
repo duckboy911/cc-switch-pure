@@ -154,9 +154,49 @@ fn add_provider_rejects_invalid_name_key_or_base_url() {
     assert_invalid_url(&service, "ftp://relay.example.com");
     assert_invalid_url(&service, "https://");
     assert_invalid_url(&service, "https:///path");
+    assert_invalid_url(&service, "https://?x=1");
+    assert_invalid_url(&service, "https://#frag");
+    assert_invalid_url(&service, "https://api.example.com:99999");
+    assert_invalid_url(&service, "https://api.example.com:0");
+    assert_invalid_url(&service, "https://api.example.com:");
+    assert_invalid_url(&service, "https://api.example.com:abc");
+    assert_invalid_url(&service, "https://api..example.com");
+    assert_invalid_url(&service, "https://.");
     assert_invalid_url(&service, "https://relay.example.com/has space");
 
     assert!(!paths.store_file().exists());
+}
+
+#[test]
+fn add_provider_accepts_case_insensitive_scheme_query_colons_and_ipv6_urls() {
+    let tmp = TempDir::new().expect("tempdir");
+    let paths = test_paths(&tmp);
+    let service = SwitchService::new(paths);
+
+    let valid_urls = [
+        ("大写协议", "HTTPS://API.EXAMPLE.COM/v1"),
+        ("含冒号查询参数", "https://api.example.com?k=a:b"),
+        ("IPv6 本地地址", "http://[::1]:8080/v1"),
+    ];
+
+    for (name, url) in valid_urls {
+        let added = service
+            .add_provider(relay_input(
+                name,
+                url,
+                "sk-valid-url-key",
+                ClaudeAuthField::AnthropicAuthToken,
+                ClaudeModelConfig::default(),
+            ))
+            .unwrap_or_else(|err| panic!("expected valid url {url}, got {err:?}"));
+        let saved = added.providers.last().expect("saved provider");
+        assert_eq!(saved.name, name);
+    }
+
+    let snap = service
+        .get_snapshot(TargetAgent::ClaudeCode)
+        .expect("snapshot");
+    assert_eq!(snap.providers.len(), 3);
 }
 
 #[test]

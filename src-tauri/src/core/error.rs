@@ -14,9 +14,6 @@ pub enum CoreError {
     #[error("当前没有生效的 {0} Provider，请先选择一个 Provider 进行切换")]
     NoActiveProvider(String),
 
-    #[error("当前版本暂不支持该目标代理: {0}")]
-    UnsupportedTargetAgent(String),
-
     #[error("无法确定当前用户主目录路径")]
     HomeDirUnavailable,
 

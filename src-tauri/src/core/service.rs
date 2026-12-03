@@ -1,4 +1,3 @@
-use std::fs;
 use std::path::Path;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
@@ -13,13 +12,16 @@ use super::codex::{
     scan_codex_live_config, validate_and_normalize_codex_settings,
 };
 use super::domain::{
-    CodexProviderSettings, ConfigDrift, CreateProviderInput, Provider, ProviderSpec, TargetAgent,
-    TargetAgentSnapshot, UpdateProviderInput, DEFAULT_IMPORTED_PROVIDER_NAME,
+    next_unique_name, CodexProviderSettings, ConfigDrift, CreateProviderInput, Provider,
+    ProviderSpec, TargetAgent, TargetAgentSnapshot, UpdateProviderInput,
+    DEFAULT_IMPORTED_PROVIDER_NAME,
 };
 use super::error::CoreError;
 use super::export_import::{self, ExportProvidersResult, ImportProvidersResult};
-use super::fs_atomic::{atomic_write_private, resolve_symlink_target};
-use super::live_engine::{read_live_config, safe_write_live_config, WriteOutcome};
+use super::live_engine::{
+    read_live_config, rollback_live_write, rollback_live_writes, safe_write_live_config,
+    WriteOutcome, WrittenLiveConfig,
+};
 use super::paths::EnvironmentPaths;
 use super::store::{self, ProviderStoreData};
 
@@ -44,24 +46,12 @@ impl SwitchService {
         &self,
         target_agent: TargetAgent,
     ) -> Result<TargetAgentSnapshot, CoreError> {
-        let _agent_guard = self.lock_agent(target_agent);
+        let _agents_guard = self.lock_all_agents();
         let _store_guard = lock_unpoisoned(&self.store_lock);
         let store_path = self.paths.store_file();
         let mut store = store::load_store(&store_path)?;
 
-        let has_providers = store
-            .providers
-            .iter()
-            .any(|p| p.target_agent() == target_agent);
-        let imported = if has_providers {
-            None
-        } else {
-            self.scan_live_config_for_import(target_agent)
-        };
-        if let Some(provider) = imported {
-            let imported_id = provider.id.clone();
-            store.providers.push(provider);
-            store.active_providers.insert(target_agent, imported_id);
+        if self.ensure_first_run_import_all_agents(&mut store) {
             store::save_store(&store_path, &store)?;
         }
 
@@ -94,13 +84,24 @@ impl SwitchService {
         &self,
         input: UpdateProviderInput,
     ) -> Result<TargetAgentSnapshot, CoreError> {
+        self.update_provider_with_save_hook(input, || Ok(()))
+    }
+
+    fn update_provider_with_save_hook<H>(
+        &self,
+        input: UpdateProviderInput,
+        before_save: H,
+    ) -> Result<TargetAgentSnapshot, CoreError>
+    where
+        H: FnOnce() -> Result<(), CoreError>,
+    {
         let name = validate_provider_name(&input.name)?;
         let normalized_spec = validate_and_normalize_spec(&input.spec)?;
         let target_agent = normalized_spec.target_agent();
 
         let _agent_guard = self.lock_agent(target_agent);
 
-        let (previous_provider, updated_provider, is_active) = {
+        let (updated_provider, is_active) = {
             let _store_guard = lock_unpoisoned(&self.store_lock);
             let store = store::load_store(&self.paths.store_file())?;
             let existing = store
@@ -122,31 +123,35 @@ impl SwitchService {
                 name,
                 spec: normalized_spec,
             };
-            (existing.clone(), updated, is_active)
+            (updated, is_active)
         };
 
-        if is_active {
-            self.apply_provider_to_live_config(target_agent, &updated_provider)?;
+        let written_configs = if is_active {
+            self.write_provider_to_live_config(target_agent, &updated_provider)?
+        } else {
+            Vec::new()
+        };
+
+        let commit_result: Result<TargetAgentSnapshot, CoreError> = (|| {
+            let _store_guard = lock_unpoisoned(&self.store_lock);
+            let store_path = self.paths.store_file();
+            let mut store = store::load_store(&store_path)?;
+            let slot = store
+                .providers
+                .iter_mut()
+                .find(|p| p.id == input.id && p.target_agent() == target_agent)
+                .ok_or_else(|| CoreError::ProviderNotFound(input.id.clone()))?;
+            *slot = updated_provider;
+            before_save()?;
+            store::save_store(&store_path, &store)?;
+            Ok(self.build_snapshot(&store, target_agent))
+        })();
+
+        if commit_result.is_err() {
+            rollback_live_writes(&written_configs);
         }
 
-        let _store_guard = lock_unpoisoned(&self.store_lock);
-        let store_path = self.paths.store_file();
-        let mut store = store::load_store(&store_path)?;
-        let slot = store
-            .providers
-            .iter_mut()
-            .find(|p| p.id == input.id && p.target_agent() == target_agent)
-            .ok_or_else(|| CoreError::ProviderNotFound(input.id.clone()))?;
-        *slot = updated_provider;
-
-        if let Err(err) = store::save_store(&store_path, &store) {
-            if is_active {
-                let _ = self.apply_provider_to_live_config(target_agent, &previous_provider);
-            }
-            return Err(err);
-        }
-
-        Ok(self.build_snapshot(&store, target_agent))
+        commit_result
     }
 
     pub fn duplicate_provider(
@@ -167,9 +172,10 @@ impl SwitchService {
         };
 
         let source = &store.providers[source_idx];
+        let base = &source.name;
         let copy = Provider {
             id: Uuid::new_v4().to_string(),
-            name: next_duplicate_name(&store.providers, target_agent, &source.name),
+            name: next_unique_name(&store.providers, target_agent, base, "副本", false),
             spec: source.spec.clone(),
         };
 
@@ -226,25 +232,32 @@ impl SwitchService {
                 .ok_or_else(|| CoreError::ProviderNotFound(provider_id.to_string()))?
         };
 
-        self.apply_provider_to_live_config(target_agent, &provider)?;
+        let written_configs = self.write_provider_to_live_config(target_agent, &provider)?;
 
-        let _store_guard = lock_unpoisoned(&self.store_lock);
-        let store_path = self.paths.store_file();
-        let mut store = store::load_store(&store_path)?;
-        let exists = store
-            .providers
-            .iter()
-            .any(|p| p.id == provider_id && p.target_agent() == target_agent);
-        if !exists {
-            return Err(CoreError::ProviderNotFound(provider_id.to_string()));
+        let commit_result: Result<TargetAgentSnapshot, CoreError> = (|| {
+            let _store_guard = lock_unpoisoned(&self.store_lock);
+            let store_path = self.paths.store_file();
+            let mut store = store::load_store(&store_path)?;
+            let exists = store
+                .providers
+                .iter()
+                .any(|p| p.id == provider_id && p.target_agent() == target_agent);
+            if !exists {
+                return Err(CoreError::ProviderNotFound(provider_id.to_string()));
+            }
+
+            store
+                .active_providers
+                .insert(target_agent, provider_id.to_string());
+            store::save_store(&store_path, &store)?;
+            Ok(self.build_snapshot(&store, target_agent))
+        })();
+
+        if commit_result.is_err() {
+            rollback_live_writes(&written_configs);
         }
 
-        store
-            .active_providers
-            .insert(target_agent, provider_id.to_string());
-        store::save_store(&store_path, &store)?;
-
-        Ok(self.build_snapshot(&store, target_agent))
+        commit_result
     }
 
     pub fn reapply_active_provider(
@@ -267,7 +280,7 @@ impl SwitchService {
                 .ok_or_else(|| CoreError::ProviderNotFound(active_id.clone()))?
         };
 
-        self.apply_provider_to_live_config(target_agent, &active_provider)?;
+        self.write_provider_to_live_config(target_agent, &active_provider)?;
 
         let _store_guard = lock_unpoisoned(&self.store_lock);
         let store = store::load_store(&self.paths.store_file())?;
@@ -275,8 +288,13 @@ impl SwitchService {
     }
 
     pub fn export_providers_json(&self) -> Result<String, CoreError> {
+        let _agents_guard = self.lock_all_agents();
         let _store_guard = lock_unpoisoned(&self.store_lock);
-        let store = store::load_store(&self.paths.store_file())?;
+        let store_path = self.paths.store_file();
+        let mut store = store::load_store(&store_path)?;
+        if self.ensure_first_run_import_all_agents(&mut store) {
+            store::save_store(&store_path, &store)?;
+        }
         export_import::serialize_providers_export(&store.providers)
     }
 
@@ -285,8 +303,13 @@ impl SwitchService {
         target_path: &Path,
     ) -> Result<ExportProvidersResult, CoreError> {
         export_import::validate_file_path(target_path, "导出文件路径不能为空")?;
+        let _agents_guard = self.lock_all_agents();
         let _store_guard = lock_unpoisoned(&self.store_lock);
-        let store = store::load_store(&self.paths.store_file())?;
+        let store_path = self.paths.store_file();
+        let mut store = store::load_store(&store_path)?;
+        if self.ensure_first_run_import_all_agents(&mut store) {
+            store::save_store(&store_path, &store)?;
+        }
         export_import::write_providers_export(target_path, &store.providers)
     }
 
@@ -311,6 +334,23 @@ impl SwitchService {
     ) -> Result<ImportProvidersResult, CoreError> {
         let raw_json = export_import::read_export_file(source_path)?;
         self.import_providers_json(&raw_json)
+    }
+
+    fn ensure_first_run_import_all_agents(&self, store: &mut ProviderStoreData) -> bool {
+        let mut imported_any = false;
+        for agent in TargetAgent::ALL {
+            let has_providers = store.providers.iter().any(|p| p.target_agent() == agent);
+            if has_providers {
+                continue;
+            }
+            if let Some(provider) = self.scan_live_config_for_import(agent) {
+                let imported_id = provider.id.clone();
+                store.providers.push(provider);
+                store.active_providers.insert(agent, imported_id);
+                imported_any = true;
+            }
+        }
+        imported_any
     }
 
     fn scan_live_config_for_import(&self, target_agent: TargetAgent) -> Option<Provider> {
@@ -381,22 +421,25 @@ impl SwitchService {
         }
     }
 
-    fn apply_provider_to_live_config(
+    fn write_provider_to_live_config(
         &self,
         target_agent: TargetAgent,
         provider: &Provider,
-    ) -> Result<(), CoreError> {
+    ) -> Result<Vec<WrittenLiveConfig>, CoreError> {
         match (target_agent, &provider.spec) {
             (TargetAgent::ClaudeCode, ProviderSpec::ClaudeCode(settings)) => {
                 let live_path = self.paths.claude_live_config_path();
                 let backup_dir = self.paths.first_write_backup_dir();
-                safe_write_live_config(&live_path, &backup_dir, true, |current| {
+                let outcome = safe_write_live_config(&live_path, &backup_dir, |current| {
                     patch_claude_live_config(&live_path, current, settings)
                 })?;
-                Ok(())
+                Ok(match outcome {
+                    WriteOutcome::Written(record) => vec![record],
+                    WriteOutcome::Unchanged => Vec::new(),
+                })
             }
             (TargetAgent::Codex, ProviderSpec::Codex(settings)) => {
-                self.apply_codex_live_config(&provider.name, settings)
+                self.write_codex_live_config(&provider.name, settings)
             }
             _ => {
                 let msg = "Provider 配置与目标代理不匹配".to_string();
@@ -405,18 +448,18 @@ impl SwitchService {
         }
     }
 
-    fn apply_codex_live_config(
+    fn write_codex_live_config(
         &self,
         provider_name: &str,
         settings: &CodexProviderSettings,
-    ) -> Result<(), CoreError> {
+    ) -> Result<Vec<WrittenLiveConfig>, CoreError> {
         match settings {
             CodexProviderSettings::ThirdPartyRelay { .. } => {
                 let config_path = self.paths.codex_live_config_path();
                 let auth_path = self.paths.codex_auth_config_path();
                 let backup_dir = self.paths.first_write_backup_dir();
                 let auth_bytes = read_live_config(&auth_path).ok().flatten();
-                safe_write_live_config(&config_path, &backup_dir, true, |current| {
+                let outcome = safe_write_live_config(&config_path, &backup_dir, |current| {
                     patch_codex_live_config(
                         &config_path,
                         current,
@@ -425,20 +468,36 @@ impl SwitchService {
                         auth_bytes.as_deref(),
                     )
                 })?;
-                Ok(())
+                Ok(match outcome {
+                    WriteOutcome::Written(record) => vec![record],
+                    WriteOutcome::Unchanged => Vec::new(),
+                })
             }
             CodexProviderSettings::OfficialApiKey { api_key, .. } => {
-                self.apply_codex_official_api_key(provider_name, settings, api_key)
+                self.write_codex_official_api_key(provider_name, settings, api_key)
             }
         }
     }
 
-    fn apply_codex_official_api_key(
+    fn write_codex_official_api_key(
         &self,
         provider_name: &str,
         settings: &CodexProviderSettings,
         api_key: &str,
-    ) -> Result<(), CoreError> {
+    ) -> Result<Vec<WrittenLiveConfig>, CoreError> {
+        self.write_codex_official_api_key_with_hook(provider_name, settings, api_key, || {})
+    }
+
+    fn write_codex_official_api_key_with_hook<H>(
+        &self,
+        provider_name: &str,
+        settings: &CodexProviderSettings,
+        api_key: &str,
+        after_toml_write: H,
+    ) -> Result<Vec<WrittenLiveConfig>, CoreError>
+    where
+        H: FnOnce(),
+    {
         let config_path = self.paths.codex_live_config_path();
         let auth_path = self.paths.codex_auth_config_path();
         let backup_dir = self.paths.first_write_backup_dir();
@@ -457,21 +516,33 @@ impl SwitchService {
         let preflight_auth = read_live_config(&auth_path)?;
         let _ = patch_codex_auth_config(&auth_path, preflight_auth.as_deref(), api_key)?;
 
-        let toml_outcome = safe_write_live_config(&config_path, &backup_dir, true, |current| {
+        let toml_outcome = safe_write_live_config(&config_path, &backup_dir, |current| {
             patch_codex_live_config(&config_path, current, provider_name, settings, None)
         })?;
 
-        let auth_result = safe_write_live_config(&auth_path, &backup_dir, true, |current| {
+        after_toml_write();
+
+        let auth_result = safe_write_live_config(&auth_path, &backup_dir, |current| {
             patch_codex_auth_config(&auth_path, current, api_key)
         });
-        if let Err(err) = auth_result {
-            if toml_outcome == WriteOutcome::Written {
-                restore_live_config_best_effort(&config_path, preflight_toml.as_deref());
+        let auth_outcome = match auth_result {
+            Ok(outcome) => outcome,
+            Err(err) => {
+                if let WriteOutcome::Written(toml_written) = toml_outcome {
+                    rollback_live_write(&toml_written);
+                }
+                return Err(err);
             }
-            return Err(err);
-        }
+        };
 
-        Ok(())
+        let mut written = Vec::new();
+        if let WriteOutcome::Written(record) = toml_outcome {
+            written.push(record);
+        }
+        if let WriteOutcome::Written(record) = auth_outcome {
+            written.push(record);
+        }
+        Ok(written)
     }
 
     fn build_snapshot(
@@ -508,6 +579,13 @@ impl SwitchService {
             TargetAgent::Codex => lock_unpoisoned(&self.codex_lock),
         }
     }
+
+    fn lock_all_agents(&self) -> (MutexGuard<'_, ()>, MutexGuard<'_, ()>) {
+        // Always lock Claude before Codex to maintain a strict global lock order.
+        let claude = lock_unpoisoned(&self.claude_lock);
+        let codex = lock_unpoisoned(&self.codex_lock);
+        (claude, codex)
+    }
 }
 
 pub(crate) fn validate_provider_name(raw: &str) -> Result<String, CoreError> {
@@ -531,45 +609,237 @@ pub(crate) fn validate_and_normalize_spec(spec: &ProviderSpec) -> Result<Provide
     }
 }
 
-fn restore_live_config_best_effort(path: &Path, original: Option<&[u8]>) {
-    match original {
-        Some(bytes) => {
-            let _ = atomic_write_private(path, bytes);
-        }
-        None => {
-            if let Ok(resolved) = resolve_symlink_target(path) {
-                let _ = fs::remove_file(resolved);
-            }
-        }
-    }
-}
-
-fn next_duplicate_name(
-    providers: &[Provider],
-    target_agent: TargetAgent,
-    base_name: &str,
-) -> String {
-    let first_candidate = format!("{base_name} (副本)");
-    if !has_provider_name(providers, target_agent, &first_candidate) {
-        return first_candidate;
-    }
-
-    let mut suffix = 2usize;
-    loop {
-        let candidate = format!("{base_name} (副本 {suffix})");
-        if !has_provider_name(providers, target_agent, &candidate) {
-            return candidate;
-        }
-        suffix += 1;
-    }
-}
-
-fn has_provider_name(providers: &[Provider], target_agent: TargetAgent, name: &str) -> bool {
-    providers
-        .iter()
-        .any(|p| p.target_agent() == target_agent && p.name == name)
-}
-
 fn lock_unpoisoned(mutex: &Mutex<()>) -> MutexGuard<'_, ()> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+
+    use tempfile::TempDir;
+
+    use super::*;
+
+    fn test_paths(tmp: &TempDir) -> EnvironmentPaths {
+        EnvironmentPaths::new(
+            tmp.path().join("app-data"),
+            tmp.path().join("claude-config"),
+            tmp.path().join("codex-config"),
+        )
+    }
+
+    fn count_source_markers(dir: &Path) -> usize {
+        let Ok(entries) = fs::read_dir(dir) else {
+            return 0;
+        };
+        entries
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".source"))
+            .count()
+    }
+
+    #[test]
+    fn codex_official_auth_failure_rolls_back_new_config_toml_and_source_marker() {
+        let tmp = TempDir::new().expect("tempdir");
+        let paths = test_paths(&tmp);
+        let service = SwitchService::new(paths.clone());
+
+        let config_path = paths.codex_live_config_path();
+        let auth_path = paths.codex_auth_config_path();
+        let backup_dir = paths.first_write_backup_dir();
+        let settings = CodexProviderSettings::OfficialApiKey {
+            api_key: "sk-openai-official".to_string(),
+            model: Some("gpt-5.4".to_string()),
+            model_reasoning_effort: None,
+        };
+
+        let broken_auth = b"{broken auth after toml";
+        let err = service
+            .write_codex_official_api_key_with_hook(
+                "OpenAI 官方",
+                &settings,
+                "sk-openai-official",
+                || {
+                    fs::write(&auth_path, broken_auth).expect("inject broken auth.json");
+                },
+            )
+            .expect_err("auth failure must return error");
+
+        assert!(matches!(err, CoreError::LiveConfigParse { .. }));
+        assert!(
+            !config_path.exists(),
+            "newly created config.toml must be removed on rollback"
+        );
+        assert_eq!(
+            count_source_markers(&backup_dir),
+            0,
+            "newly created .source marker must not remain stranded after rollback"
+        );
+        assert_eq!(
+            fs::read(&auth_path).expect("read injected auth"),
+            broken_auth
+        );
+    }
+
+    #[test]
+    fn codex_official_auth_failure_preserves_concurrent_config_toml_edit() {
+        let tmp = TempDir::new().expect("tempdir");
+        let paths = test_paths(&tmp);
+        fs::create_dir_all(&paths.codex_config_dir).expect("create codex dir");
+        let config_path = paths.codex_live_config_path();
+        let auth_path = paths.codex_auth_config_path();
+        fs::write(&config_path, "approval_policy = \"on-request\"\n").expect("seed config.toml");
+
+        let service = SwitchService::new(paths);
+        let settings = CodexProviderSettings::OfficialApiKey {
+            api_key: "sk-openai-official".to_string(),
+            model: Some("gpt-5.4".to_string()),
+            model_reasoning_effort: None,
+        };
+
+        let concurrent_toml = "approval_policy = \"never\"\nsandbox_mode = \"read-only\"\n";
+        let err = service
+            .write_codex_official_api_key_with_hook(
+                "OpenAI 官方",
+                &settings,
+                "sk-openai-official",
+                || {
+                    fs::write(&config_path, concurrent_toml).expect("simulate concurrent edit");
+                    fs::write(&auth_path, b"{broken auth").expect("inject broken auth.json");
+                },
+            )
+            .expect_err("auth failure must return error");
+
+        assert!(matches!(err, CoreError::LiveConfigParse { .. }));
+        assert_eq!(
+            fs::read_to_string(&config_path).expect("read config.toml"),
+            concurrent_toml,
+            "rollback must not clobber concurrent external edit to config.toml"
+        );
+    }
+
+    #[test]
+    fn update_active_codex_relay_to_official_rolls_back_config_and_auth_on_store_failure() {
+        let tmp = TempDir::new().expect("tempdir");
+        let paths = test_paths(&tmp);
+        fs::create_dir_all(&paths.codex_config_dir).expect("create codex dir");
+
+        let config_path = paths.codex_live_config_path();
+        let auth_path = paths.codex_auth_config_path();
+        let backup_dir = paths.first_write_backup_dir();
+        let original_auth = b"{\"auth_mode\":\"chatgpt\",\"tokens\":{\"access_token\":\"tok\"}}\n";
+        fs::write(&auth_path, original_auth).expect("seed oauth auth.json");
+
+        let service = SwitchService::new(paths);
+        let added = service
+            .add_provider(CreateProviderInput {
+                name: "主力 Codex 中转".to_string(),
+                spec: ProviderSpec::Codex(CodexProviderSettings::ThirdPartyRelay {
+                    base_url: "https://relay.example.com/v1".to_string(),
+                    api_key: "sk-relay-123".to_string(),
+                    wire_api: "responses".to_string(),
+                    model: Some("gpt-5.4".to_string()),
+                    model_reasoning_effort: Some("high".to_string()),
+                }),
+            })
+            .expect("add relay");
+        let id = added.providers[0].id.clone();
+
+        service
+            .switch_provider(TargetAgent::Codex, &id)
+            .expect("switch relay active");
+        let relay_toml_before = fs::read(&config_path).expect("read relay config.toml");
+
+        // Edit Active Relay -> Official, but simulate store persistence failure after live writes.
+        let update_input = UpdateProviderInput {
+            id,
+            name: "切换失败的官方".to_string(),
+            spec: ProviderSpec::Codex(CodexProviderSettings::OfficialApiKey {
+                api_key: "sk-openai-stranded-check".to_string(),
+                model: Some("o3".to_string()),
+                model_reasoning_effort: None,
+            }),
+        };
+        let err = service
+            .update_provider_with_save_hook(update_input, || {
+                Err(CoreError::Io("simulated store save failure".to_string()))
+            })
+            .expect_err("simulated save failure must fail update");
+
+        assert!(matches!(err, CoreError::Io(_)));
+        assert_eq!(
+            fs::read(&config_path).expect("read rolled back config.toml"),
+            relay_toml_before
+        );
+        assert_eq!(
+            fs::read(&auth_path).expect("read rolled back auth.json"),
+            original_auth,
+            "OPENAI_API_KEY must not remain stranded in auth.json after rollback"
+        );
+
+        // Only config.toml's pre-existing First-Write Backup marker should remain; auth.json's
+        // newly created marker must have been cleaned up on rollback.
+        let auth_markers = fs::read_dir(&backup_dir)
+            .expect("read backup dir")
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().contains("auth.json"))
+            .count();
+        assert_eq!(auth_markers, 0);
+    }
+
+    #[test]
+    fn update_active_codex_relay_to_official_removes_newly_created_auth_json_on_store_failure() {
+        let tmp = TempDir::new().expect("tempdir");
+        let paths = test_paths(&tmp);
+        let service = SwitchService::new(paths.clone());
+
+        let added = service
+            .add_provider(CreateProviderInput {
+                name: "无登录中转".to_string(),
+                spec: ProviderSpec::Codex(CodexProviderSettings::ThirdPartyRelay {
+                    base_url: "https://relay.example.com/v1".to_string(),
+                    api_key: "sk-relay-no-auth".to_string(),
+                    wire_api: "responses".to_string(),
+                    model: Some("gpt-5.4".to_string()),
+                    model_reasoning_effort: None,
+                }),
+            })
+            .expect("add relay");
+        let id = added.providers[0].id.clone();
+
+        service
+            .switch_provider(TargetAgent::Codex, &id)
+            .expect("switch relay");
+
+        let config_path = paths.codex_live_config_path();
+        let auth_path = paths.codex_auth_config_path();
+        assert!(!auth_path.exists());
+        let relay_toml_before = fs::read(&config_path).expect("read relay toml");
+
+        let update_input = UpdateProviderInput {
+            id,
+            name: "转为官方".to_string(),
+            spec: ProviderSpec::Codex(CodexProviderSettings::OfficialApiKey {
+                api_key: "sk-openai-new".to_string(),
+                model: Some("gpt-5.4".to_string()),
+                model_reasoning_effort: None,
+            }),
+        };
+        let err = service
+            .update_provider_with_save_hook(update_input, || {
+                Err(CoreError::Io("simulated store save failure".to_string()))
+            })
+            .expect_err("simulated save failure must fail update");
+
+        assert!(matches!(err, CoreError::Io(_)));
+        assert_eq!(
+            fs::read(&config_path).expect("read rolled back config.toml"),
+            relay_toml_before
+        );
+        assert!(
+            !auth_path.exists(),
+            "newly created auth.json must be removed on rollback"
+        );
+    }
 }

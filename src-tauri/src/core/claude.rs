@@ -7,8 +7,10 @@ use super::domain::{
 };
 use super::error::CoreError;
 use super::json_patch::{
-    parse_json_object_optional, patch_json_object, remove_key, set_string_in_place,
+    get_non_empty_json_string, parse_json_object_optional, patch_json_object, remove_key,
+    set_string_in_place,
 };
+use super::validation::is_valid_http_url;
 
 pub const CLAUDE_ENV_BASE_URL: &str = "ANTHROPIC_BASE_URL";
 pub const CLAUDE_ENV_AUTH_TOKEN: &str = "ANTHROPIC_AUTH_TOKEN";
@@ -107,14 +109,6 @@ pub fn scan_claude_live_config(
     })
 }
 
-fn get_non_empty_json_string(map: &Map<String, Value>, key: &str) -> Option<String> {
-    map.get(key)
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_string)
-}
-
 pub fn detect_claude_config_drift(
     path: &Path,
     current: Result<Option<Vec<u8>>, CoreError>,
@@ -131,13 +125,13 @@ pub fn detect_claude_config_drift(
         }
         Err(_) => {
             let msg = "检测到实时配置文件无法读取，无法对齐当前 Provider";
-            return Some(unreadable_claude_drift(msg));
+            return Some(ConfigDrift::unreadable(msg));
         }
     };
 
     let Ok(Some(root)) = parse_json_object_optional(path, Some(&bytes)) else {
         let msg = "检测到实时配置语法错误或结构无效，无法对齐当前 Provider";
-        return Some(unreadable_claude_drift(msg));
+        return Some(ConfigDrift::unreadable(msg));
     };
 
     let env = match root.get("env") {
@@ -145,7 +139,7 @@ pub fn detect_claude_config_drift(
         Some(Value::Object(map)) => Some(map),
         Some(_) => {
             let msg = "检测到实时配置 env 字段结构无效，无法对齐当前 Provider";
-            return Some(unreadable_claude_drift(msg));
+            return Some(ConfigDrift::unreadable(msg));
         }
     };
 
@@ -173,14 +167,6 @@ pub fn detect_claude_config_drift(
             summary: "检测到实时配置已被外部修改，与当前生效的 Provider 不一致".to_string(),
             changed_fields,
         })
-    }
-}
-
-fn unreadable_claude_drift(summary: &str) -> ConfigDrift {
-    ConfigDrift {
-        kind: ConfigDriftKind::LiveConfigUnreadable,
-        summary: summary.to_string(),
-        changed_fields: Vec::new(),
     }
 }
 
@@ -251,10 +237,10 @@ pub fn patch_claude_live_config(
                     message: "env 字段必须是 JSON 对象".to_string(),
                 });
             };
-            apply_claude_owned_env(env_map, settings);
+            write_claude_owned_env(env_map, settings);
         } else {
             let mut env_map = Map::new();
-            apply_claude_owned_env(&mut env_map, settings);
+            write_claude_owned_env(&mut env_map, settings);
             root.insert("env".to_string(), Value::Object(env_map));
         }
 
@@ -262,112 +248,11 @@ pub fn patch_claude_live_config(
     })
 }
 
-fn apply_claude_owned_env(env: &mut Map<String, Value>, settings: &ClaudeProviderSettings) {
-    match settings {
-        ClaudeProviderSettings::ThirdPartyRelay {
-            base_url,
-            api_key,
-            auth_field,
-            models,
-        } => {
-            set_string_in_place(env, CLAUDE_ENV_BASE_URL, base_url.clone());
-            match auth_field {
-                ClaudeAuthField::AnthropicAuthToken => {
-                    set_string_in_place(env, CLAUDE_ENV_AUTH_TOKEN, api_key.clone());
-                    remove_key(env, CLAUDE_ENV_API_KEY);
-                }
-                ClaudeAuthField::AnthropicApiKey => {
-                    set_string_in_place(env, CLAUDE_ENV_API_KEY, api_key.clone());
-                    remove_key(env, CLAUDE_ENV_AUTH_TOKEN);
-                }
-            }
-
-            apply_claude_models(env, models);
+fn write_claude_owned_env(env: &mut Map<String, Value>, settings: &ClaudeProviderSettings) {
+    for (key, value) in expected_claude_owned_env(settings) {
+        match value {
+            Some(v) => set_string_in_place(env, key, v),
+            None => remove_key(env, key),
         }
-        ClaudeProviderSettings::OfficialApiKey { api_key, models } => {
-            remove_key(env, CLAUDE_ENV_BASE_URL);
-            remove_key(env, CLAUDE_ENV_AUTH_TOKEN);
-            set_string_in_place(env, CLAUDE_ENV_API_KEY, api_key.clone());
-            apply_claude_models(env, models);
-        }
-    }
-}
-
-fn apply_claude_models(env: &mut Map<String, Value>, models: &ClaudeModelConfig) {
-    let normalized_models = models.normalized();
-    set_or_remove_optional(env, CLAUDE_ENV_MODEL, normalized_models.model.as_deref());
-    set_or_remove_optional(
-        env,
-        CLAUDE_ENV_SONNET_MODEL,
-        normalized_models.sonnet_model.as_deref(),
-    );
-    set_or_remove_optional(
-        env,
-        CLAUDE_ENV_OPUS_MODEL,
-        normalized_models.opus_model.as_deref(),
-    );
-    set_or_remove_optional(
-        env,
-        CLAUDE_ENV_HAIKU_MODEL,
-        normalized_models.haiku_model.as_deref(),
-    );
-    set_or_remove_optional(
-        env,
-        CLAUDE_ENV_SMALL_FAST_MODEL,
-        normalized_models.small_fast_model.as_deref(),
-    );
-}
-
-fn set_or_remove_optional(env: &mut Map<String, Value>, key: &str, value: Option<&str>) {
-    match value {
-        Some(v) => set_string_in_place(env, key, v.to_string()),
-        None => remove_key(env, key),
-    }
-}
-
-pub fn is_valid_http_url(raw: &str) -> bool {
-    if raw.is_empty() || raw.chars().any(char::is_whitespace) {
-        return false;
-    }
-
-    let rest = raw
-        .strip_prefix("https://")
-        .or_else(|| raw.strip_prefix("http://"));
-    let Some(rest) = rest else {
-        return false;
-    };
-
-    let authority = rest.split('/').next().unwrap_or("");
-    if authority.is_empty() {
-        return false;
-    }
-
-    if let Some(after_bracket) = authority.strip_prefix('[') {
-        let Some((host, remainder)) = after_bracket.split_once(']') else {
-            return false;
-        };
-        if host.is_empty() {
-            return false;
-        }
-        return remainder.is_empty() || is_valid_port_suffix(remainder);
-    }
-
-    let (host, port_suffix) = match authority.split_once(':') {
-        Some((h, p)) => (h, Some(p)),
-        None => (authority, None),
-    };
-    if host.is_empty() || host.starts_with('.') || host.ends_with('.') {
-        return false;
-    }
-    match port_suffix {
-        Some(port) => !port.is_empty() && port.chars().all(|c| c.is_ascii_digit()),
-        None => true,
-    }
-}
-
-fn is_valid_port_suffix(remainder: &str) -> bool {
-    match remainder.strip_prefix(':') {
-        Some(port) => !port.is_empty() && port.chars().all(|c| c.is_ascii_digit()),
-        None => false,
     }
 }
