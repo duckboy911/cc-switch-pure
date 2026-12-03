@@ -204,6 +204,45 @@ jobs:
 
           Get-ChildItem -Path 'release-assets' | Format-Table Name, Length -AutoSize
 
+      - name: Smoke-test MSI install without WebView2 and offline
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          # Regression guard for v0.1.0 Error 1722: the MSI must install on a machine where
+          # WebView2 is not registered and Microsoft's download server is unreachable.
+          $webview2Keys = @(
+            'HKLM:\SOFTWARE\WOW6432Node\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}',
+            'HKLM:\SOFTWARE\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}',
+            'HKCU:\SOFTWARE\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}'
+          )
+          foreach ($key in $webview2Keys) {
+            if (Test-Path $key) { Remove-Item $key -Recurse -Force }
+          }
+          Add-Content -Path "$env:windir\System32\drivers\etc\hosts" -Value "`n0.0.0.0 go.microsoft.com`n"
+          ipconfig /flushdns | Out-Null
+
+          $msi = Get-ChildItem -Path 'release-assets' -Filter '*.msi' -File | Select-Object -First 1
+          $log = Join-Path $env:RUNNER_TEMP 'msi-install.log'
+          $install = Start-Process msiexec.exe -Wait -PassThru -ArgumentList @(
+            '/i', "`"$($msi.FullName)`"", '/qn', '/norestart', '/l*v', "`"$log`"")
+          if ($install.ExitCode -ne 0) {
+            Select-String -Path $log -Pattern 'Return value 3' -Context 10,2 | ForEach-Object { $_.ToString() }
+            throw "MSI install failed with exit code $($install.ExitCode)"
+          }
+
+          $installDir = Join-Path $env:ProgramFiles 'CC Switch Pure'
+          $installedExe = Get-ChildItem -Path $installDir -Filter '*.exe' -File -ErrorAction SilentlyContinue
+          if (-not $installedExe) {
+            throw "No executable installed under $installDir"
+          }
+          Write-Host "Installed: $($installedExe.FullName -join ', ')"
+
+          $uninstall = Start-Process msiexec.exe -Wait -PassThru -ArgumentList @(
+            '/x', "`"$($msi.FullName)`"", '/qn', '/norestart')
+          if ($uninstall.ExitCode -ne 0) {
+            throw "MSI uninstall failed with exit code $($uninstall.ExitCode)"
+          }
+
       - name: Upload Windows bundle artifacts
         uses: actions/upload-artifact@v4
         with:

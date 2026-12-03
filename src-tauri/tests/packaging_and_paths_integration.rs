@@ -372,3 +372,19 @@ fn tauri_bundle_icons_are_valid_rgba_pngs_and_multi_size_ico() {
     assert!(has_square_appimage_png);
     assert!(has_valid_ico);
 }
+
+#[test]
+fn windows_msi_never_downloads_webview2_during_install() {
+    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let tauri_path = manifest_dir.join("tauri.conf.json");
+    let tauri_raw = fs::read_to_string(tauri_path).expect("read tauri.conf.json");
+    let tauri_conf: Value = serde_json::from_str(&tauri_raw).expect("parse tauri.conf.json");
+
+    // The default `downloadBootstrapper` mode runs a PowerShell download from go.microsoft.com
+    // inside the MSI; when that server is unreachable the whole install rolls back (Error 1722).
+    assert_eq!(
+        tauri_conf["bundle"]["windows"]["webviewInstallMode"]["type"],
+        "skip",
+        "MSI must not download WebView2 during install"
+    );
+}

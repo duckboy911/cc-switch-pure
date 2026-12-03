@@ -56,6 +56,9 @@
     },
     "windows": {
       "allowDowngrades": true,
+      "webviewInstallMode": {
+        "type": "skip"
+      },
       "wix": {
         "language": "en-US",
         "upgradeCode": "46c79295-30cc-54cd-9f33-ecdab0771860"
