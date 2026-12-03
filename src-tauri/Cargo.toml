@@ -1,6 +1,6 @@
 [package]
 name = "cc-switch-pure"
-version = "0.1.0"
+version = "0.1.1"
 description = "Minimalist local switcher & proxy for Claude Code & Codex"
 authors = ["Jason Young", "duckboy911"]
 license = "MIT"

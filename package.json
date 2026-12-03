@@ -1,6 +1,6 @@
 {
   "name": "cc-switch-pure",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Clean provider switcher and local proxy for Claude Code & Codex",
   "type": "module",
   "scripts": {
