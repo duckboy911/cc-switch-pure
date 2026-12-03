@@ -383,8 +383,7 @@ fn windows_msi_never_downloads_webview2_during_install() {
     // The default `downloadBootstrapper` mode runs a PowerShell download from go.microsoft.com
     // inside the MSI; when that server is unreachable the whole install rolls back (Error 1722).
     assert_eq!(
-        tauri_conf["bundle"]["windows"]["webviewInstallMode"]["type"],
-        "skip",
+        tauri_conf["bundle"]["windows"]["webviewInstallMode"]["type"], "skip",
         "MSI must not download WebView2 during install"
     );
 }
