@@ -6,6 +6,7 @@ import { ExportWarningDialog } from "@/components/ExportWarningDialog";
 import { ImportExportActions } from "@/components/ImportExportActions";
 import { ProviderCard } from "@/components/ProviderCard";
 import { ProviderFormModal } from "@/components/ProviderFormModal";
+import { targetAgentLabel } from "@/lib/agent";
 import {
   exportProvidersToPath,
   formatExportSuccessMessage,
@@ -32,10 +33,7 @@ import type {
   UpdateProviderInput,
 } from "@/types/provider";
 
-const TARGET_AGENT_TABS: ReadonlyArray<{ id: TargetAgent; label: string }> = [
-  { id: "claude_code", label: "Claude Code" },
-  { id: "codex", label: "Codex" },
-];
+const TARGET_AGENT_TABS: ReadonlyArray<TargetAgent> = ["claude_code", "codex"];
 
 const ACTIVE_DELETE_GUARD_MESSAGE =
   "无法删除当前生效的 Provider，请先切换至其他 Provider 后再删除";
@@ -100,6 +98,7 @@ export default function App() {
     if (nextAgent === activeAgent) {
       return;
     }
+    activeAgentRef.current = nextAgent;
     setIsFormModalOpen(false);
     setEditingProvider(null);
     setModalError(null);
@@ -143,12 +142,12 @@ export default function App() {
     setNoticeMessage(null);
     try {
       const updated = await reapplyActiveProvider(requestedAgent);
-      if (activeAgentRef.current === requestedAgent) {
+      if (updated.target_agent === activeAgentRef.current) {
         setSnapshot(updated);
         setNoticeMessage(
           activeName
-            ? `已重新应用「${activeName}」的受管字段`
-            : "已重新应用当前生效 Provider 的受管字段",
+            ? `已重新应用「${activeName}」的核心连接字段`
+            : "已重新应用当前生效 Provider 的核心连接字段",
         );
       }
     } catch (err) {
@@ -181,19 +180,22 @@ export default function App() {
   };
 
   const handleCreateProvider = async (input: CreateProviderInput) => {
+    const requestedAgent = input.spec.target_agent;
     setIsSubmitting(true);
     setModalError(null);
     try {
       const updated = await addProvider(input);
-      if (updated.target_agent === activeAgent) {
+      if (updated.target_agent === activeAgentRef.current) {
         setSnapshot(updated);
+        setIsFormModalOpen(false);
+        setEditingProvider(null);
+        setErrorMessage(null);
+        setNoticeMessage(`已保存 Provider「${input.name}」`);
       }
-      setIsFormModalOpen(false);
-      setEditingProvider(null);
-      setErrorMessage(null);
-      setNoticeMessage(`已保存 Provider「${input.name}」`);
     } catch (err) {
-      setModalError(formatInvokeError(err));
+      if (activeAgentRef.current === requestedAgent) {
+        setModalError(formatInvokeError(err));
+      }
       throw err;
     } finally {
       setIsSubmitting(false);
@@ -201,24 +203,27 @@ export default function App() {
   };
 
   const handleUpdateProvider = async (input: UpdateProviderInput) => {
+    const requestedAgent = input.spec.target_agent;
     const wasActive = snapshot?.active_provider_id === input.id;
     setIsSubmitting(true);
     setModalError(null);
     try {
       const updated = await updateProvider(input);
-      if (updated.target_agent === activeAgent) {
+      if (updated.target_agent === activeAgentRef.current) {
         setSnapshot(updated);
+        setIsFormModalOpen(false);
+        setEditingProvider(null);
+        setErrorMessage(null);
+        setNoticeMessage(
+          wasActive
+            ? `已更新当前生效 Provider「${input.name}」并重新写入实时配置`
+            : `已更新 Provider「${input.name}」`,
+        );
       }
-      setIsFormModalOpen(false);
-      setEditingProvider(null);
-      setErrorMessage(null);
-      setNoticeMessage(
-        wasActive
-          ? `已更新当前生效 Provider「${input.name}」并重新写入实时配置`
-          : `已更新 Provider「${input.name}」`,
-      );
     } catch (err) {
-      setModalError(formatInvokeError(err));
+      if (activeAgentRef.current === requestedAgent) {
+        setModalError(formatInvokeError(err));
+      }
       throw err;
     } finally {
       setIsSubmitting(false);
@@ -234,14 +239,18 @@ export default function App() {
     try {
       const updated = await duplicateProvider(targetAgent, provider.id);
       const created = updated.providers.find((item) => !previousIds.has(item.id));
-      if (updated.target_agent === activeAgent) {
+      if (updated.target_agent === activeAgentRef.current) {
         setSnapshot(updated);
+        setNoticeMessage(`已复制 Provider「${created?.name ?? provider.name}」`);
       }
-      setNoticeMessage(`已复制 Provider「${created?.name ?? provider.name}」`);
     } catch (err) {
-      setErrorMessage(formatInvokeError(err));
+      if (activeAgentRef.current === targetAgent) {
+        setErrorMessage(formatInvokeError(err));
+      }
     } finally {
-      setDuplicatingId(null);
+      if (activeAgentRef.current === targetAgent) {
+        setDuplicatingId(null);
+      }
     }
   };
 
@@ -261,14 +270,16 @@ export default function App() {
     setDeleteError(null);
     try {
       const updated = await deleteProvider(targetAgent, provider.id);
-      if (updated.target_agent === activeAgent) {
+      if (updated.target_agent === activeAgentRef.current) {
         setSnapshot(updated);
+        setDeletingProvider(null);
+        setErrorMessage(null);
+        setNoticeMessage(`已删除 Provider「${provider.name}」`);
       }
-      setDeletingProvider(null);
-      setErrorMessage(null);
-      setNoticeMessage(`已删除 Provider「${provider.name}」`);
     } catch (err) {
-      setDeleteError(formatInvokeError(err));
+      if (activeAgentRef.current === targetAgent) {
+        setDeleteError(formatInvokeError(err));
+      }
     } finally {
       setIsDeleting(false);
     }
@@ -281,14 +292,18 @@ export default function App() {
     setNoticeMessage(null);
     try {
       const updated = await switchProvider(targetAgent, provider.id);
-      if (updated.target_agent === activeAgent) {
+      if (updated.target_agent === activeAgentRef.current) {
         setSnapshot(updated);
+        setNoticeMessage(`已切换至「${provider.name}」`);
       }
-      setNoticeMessage(`已切换至「${provider.name}」`);
     } catch (err) {
-      setErrorMessage(formatInvokeError(err));
+      if (activeAgentRef.current === targetAgent) {
+        setErrorMessage(formatInvokeError(err));
+      }
     } finally {
-      setSwitchingId(null);
+      if (activeAgentRef.current === targetAgent) {
+        setSwitchingId(null);
+      }
     }
   };
 
@@ -351,11 +366,11 @@ export default function App() {
 
   const isEditingActive =
     editingProvider !== null && snapshot?.active_provider_id === editingProvider.id;
-  const activeAgentLabel = activeAgent === "claude_code" ? "Claude Code" : "Codex";
+  const activeAgentLabel = targetAgentLabel(activeAgent);
   const emptyDescription =
     activeAgent === "claude_code"
       ? "添加一个第三方中转或官方 API Key Provider，即可一键安全切换连接配置，不影响 hooks、MCP 和插件设置。"
-      : "添加一个第三方中转或官方 API Key Provider，即可一键安全切换 config.toml 与 auth.json 中的受管字段，保留注释与其余配置。";
+      : "添加一个第三方中转或官方 API Key Provider，即可一键安全切换 config.toml 与 auth.json 中的核心连接字段，保留注释与其余配置。";
 
   return (
     <div className="min-h-screen bg-slate-50 text-slate-900 dark:bg-slate-950 dark:text-slate-100">
@@ -378,22 +393,22 @@ export default function App() {
             aria-label="目标代理切换"
             className="flex items-center gap-1 rounded-lg bg-slate-100 p-1 dark:bg-slate-800"
           >
-            {TARGET_AGENT_TABS.map((tab) => {
-              const selected = activeAgent === tab.id;
+            {TARGET_AGENT_TABS.map((agentId) => {
+              const selected = activeAgent === agentId;
               return (
                 <button
-                  key={tab.id}
+                  key={agentId}
                   type="button"
                   role="tab"
                   aria-selected={selected}
-                  onClick={() => handleSelectAgent(tab.id)}
+                  onClick={() => handleSelectAgent(agentId)}
                   className={`rounded-md px-3.5 py-1.5 text-sm font-medium transition ${
                     selected
                       ? "bg-white text-slate-900 shadow-sm dark:bg-slate-950 dark:text-slate-100"
                       : "text-slate-600 hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-100"
                   }`}
                 >
-                  {tab.label}
+                  {targetAgentLabel(agentId)}
                 </button>
               );
             })}

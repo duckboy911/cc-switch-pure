@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use uuid::Uuid;
 
-use super::domain::{Provider, TargetAgent};
+use super::domain::{next_unique_name, Provider, TargetAgent};
 use super::error::CoreError;
 use super::fs_atomic::atomic_write_private;
 use super::service::{validate_and_normalize_spec, validate_provider_name};
@@ -177,7 +177,8 @@ pub fn merge_imported_providers(
             provider.id
         };
 
-        let assigned_name = next_imported_name(&store.providers, target_agent, &provider.name);
+        let base = &provider.name;
+        let assigned_name = next_unique_name(&store.providers, target_agent, base, "导入", true);
 
         store.providers.push(Provider {
             id: assigned_id,
@@ -240,32 +241,6 @@ fn next_unique_uuid(used_ids: &mut HashSet<String>) -> String {
             return candidate;
         }
     }
-}
-
-fn next_imported_name(providers: &[Provider], agent: TargetAgent, base_name: &str) -> String {
-    if !has_agent_provider_name(providers, agent, base_name) {
-        return base_name.to_string();
-    }
-
-    let first_candidate = format!("{base_name} (导入)");
-    if !has_agent_provider_name(providers, agent, &first_candidate) {
-        return first_candidate;
-    }
-
-    let mut suffix = 2usize;
-    loop {
-        let candidate = format!("{base_name} (导入 {suffix})");
-        if !has_agent_provider_name(providers, agent, &candidate) {
-            return candidate;
-        }
-        suffix += 1;
-    }
-}
-
-fn has_agent_provider_name(providers: &[Provider], agent: TargetAgent, name: &str) -> bool {
-    providers
-        .iter()
-        .any(|p| p.target_agent() == agent && p.name == name)
 }
 
 fn current_utc_iso8601() -> String {

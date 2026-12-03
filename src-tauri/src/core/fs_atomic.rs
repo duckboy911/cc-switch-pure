@@ -70,7 +70,7 @@ pub fn resolve_symlink_target(path: &Path) -> io::Result<PathBuf> {
     ))
 }
 
-pub fn stage_write(target: &Path, content: &[u8], private: bool) -> io::Result<StagedFile> {
+pub fn stage_write(target: &Path, content: &[u8]) -> io::Result<StagedFile> {
     let resolved = resolve_symlink_target(target)?;
     let parent = resolved
         .parent()
@@ -81,7 +81,7 @@ pub fn stage_write(target: &Path, content: &[u8], private: bool) -> io::Result<S
 
     fs::create_dir_all(parent)?;
 
-    let (tmp_path, mut file) = create_sibling_temp(parent, file_name, private)?;
+    let (tmp_path, mut file) = create_sibling_temp(parent, file_name)?;
     let write_result = (|| -> io::Result<()> {
         file.write_all(content)?;
         file.flush()?;
@@ -95,7 +95,7 @@ pub fn stage_write(target: &Path, content: &[u8], private: bool) -> io::Result<S
         return Err(err);
     }
 
-    if let Err(err) = apply_permissions(&tmp_path, &resolved, private) {
+    if let Err(err) = set_private_permissions(&tmp_path) {
         let _ = fs::remove_file(&tmp_path);
         return Err(err);
     }
@@ -108,18 +108,14 @@ pub fn stage_write(target: &Path, content: &[u8], private: bool) -> io::Result<S
 }
 
 pub fn atomic_write_private(target: &Path, content: &[u8]) -> io::Result<()> {
-    let staged = stage_write(target, content, true)?;
+    let staged = stage_write(target, content)?;
     staged.commit()
 }
 
 fn create_sibling_temp(
     parent: &Path,
     file_name: &std::ffi::OsStr,
-    private: bool,
 ) -> io::Result<(PathBuf, fs::File)> {
-    #[cfg(not(unix))]
-    let _ = private;
-
     let pid = std::process::id();
     for _ in 0..MAX_TEMP_ATTEMPTS {
         let nanos = SystemTime::now()
@@ -134,7 +130,7 @@ fn create_sibling_temp(
         let mut options = OpenOptions::new();
         options.write(true).create_new(true);
         #[cfg(unix)]
-        if private {
+        {
             use std::os::unix::fs::OpenOptionsExt;
             options.mode(0o600);
         }
@@ -153,19 +149,14 @@ fn create_sibling_temp(
 }
 
 #[cfg(unix)]
-fn apply_permissions(tmp_path: &Path, resolved_target: &Path, private: bool) -> io::Result<()> {
+fn set_private_permissions(tmp_path: &Path) -> io::Result<()> {
     use std::os::unix::fs::PermissionsExt;
 
-    if private {
-        fs::set_permissions(tmp_path, fs::Permissions::from_mode(0o600))?;
-    } else if let Ok(meta) = fs::metadata(resolved_target) {
-        fs::set_permissions(tmp_path, meta.permissions())?;
-    }
-    Ok(())
+    fs::set_permissions(tmp_path, fs::Permissions::from_mode(0o600))
 }
 
 #[cfg(not(unix))]
-fn apply_permissions(_tmp_path: &Path, _resolved_target: &Path, _private: bool) -> io::Result<()> {
+fn set_private_permissions(_tmp_path: &Path) -> io::Result<()> {
     Ok(())
 }
 

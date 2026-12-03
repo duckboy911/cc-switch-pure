@@ -9,6 +9,7 @@ pub mod live_engine;
 pub mod paths;
 pub mod service;
 pub mod store;
+pub mod validation;
 
 pub use domain::{
     ClaudeAuthField, ClaudeModelConfig, ClaudeProviderSettings, CodexProviderSettings, ConfigDrift,

@@ -904,3 +904,126 @@ fn reapply_after_first_run_import_creates_first_write_backup_once_and_clears_dri
         original
     );
 }
+
+#[test]
+fn first_run_claude_snapshot_discovers_codex_read_only_for_immediate_export() {
+    let tmp = TempDir::new().expect("tempdir");
+    let paths = test_paths(&tmp);
+    fs::create_dir_all(&paths.claude_config_dir).expect("create claude dir");
+    fs::create_dir_all(&paths.codex_config_dir).expect("create codex dir");
+
+    let claude_raw = r#"{
+  "hooks": { "keep": true },
+  "env": {
+    "ANTHROPIC_BASE_URL": "https://claude-startup.example.com",
+    "ANTHROPIC_AUTH_TOKEN": "sk-claude-startup-111"
+  }
+}
+"#;
+    let codex_toml = r#"# Codex startup comment
+model_provider = "custom"
+model = "gpt-5.4"
+
+[model_providers.custom]
+name = "Startup Codex Relay"
+base_url = "https://codex-startup.example.com/v1"
+wire_api = "responses"
+experimental_bearer_token = "sk-codex-startup-222"
+requires_openai_auth = true
+"#;
+    let codex_auth = r#"{"auth_mode":"chatgpt","tokens":{"access_token":"eyJ-startup"}}"#;
+
+    let claude_path = paths.claude_live_config_path();
+    let codex_path = paths.codex_live_config_path();
+    let auth_path = paths.codex_auth_config_path();
+    fs::write(&claude_path, claude_raw).expect("write claude settings");
+    fs::write(&codex_path, codex_toml).expect("write codex config.toml");
+    fs::write(&auth_path, codex_auth).expect("write codex auth.json");
+
+    let service = SwitchService::new(paths.clone());
+
+    // Simulate app launch on default Claude Code tab without ever clicking Codex tab.
+    let claude_snap = service
+        .get_snapshot(TargetAgent::ClaudeCode)
+        .expect("startup claude snapshot");
+    assert_eq!(claude_snap.providers.len(), 1);
+    assert_eq!(claude_snap.config_drift, None);
+
+    // Immediately export without ever requesting a Codex snapshot first.
+    let exported_json = service
+        .export_providers_json()
+        .expect("export immediately after launch");
+    let exported: Value = serde_json::from_str(&exported_json).expect("parse export json");
+    let exported_providers = exported["providers"].as_array().expect("providers array");
+    assert_eq!(exported_providers.len(), 2);
+    let first_agent = &exported_providers[0]["spec"]["target_agent"];
+    assert_eq!(first_agent, "claude_code");
+    assert_eq!(exported_providers[1]["spec"]["target_agent"], "codex");
+    assert_eq!(exported_providers[1]["name"], "Startup Codex Relay");
+
+    // All Live Config files remain byte-for-byte untouched and no First-Write Backup exists.
+    assert_eq!(
+        fs::read_to_string(&claude_path).expect("claude untouched"),
+        claude_raw
+    );
+    assert_eq!(
+        fs::read_to_string(&codex_path).expect("codex toml untouched"),
+        codex_toml
+    );
+    assert_eq!(
+        fs::read_to_string(&auth_path).expect("codex auth untouched"),
+        codex_auth
+    );
+    assert!(!paths.first_write_backup_dir().exists());
+
+    // Later opening the Codex tab returns the exact same imported provider idempotently.
+    let codex_snap = service
+        .get_snapshot(TargetAgent::Codex)
+        .expect("subsequent codex snapshot");
+    assert_eq!(codex_snap.providers.len(), 1);
+    assert_eq!(codex_snap.providers[0].name, "Startup Codex Relay");
+    assert_eq!(
+        codex_snap.providers[0].id,
+        exported_providers[1]["id"].as_str().expect("codex id")
+    );
+    assert_eq!(
+        codex_snap.active_provider_id.as_deref(),
+        Some(codex_snap.providers[0].id.as_str())
+    );
+    assert_eq!(codex_snap.config_drift, None);
+}
+
+#[test]
+fn export_to_path_on_fresh_store_discovers_existing_codex_live_config_read_only() {
+    let tmp = TempDir::new().expect("tempdir");
+    let paths = test_paths(&tmp);
+    fs::create_dir_all(&paths.codex_config_dir).expect("create codex dir");
+
+    let codex_toml = r#"model_provider = "custom"
+model = "gpt-5.4"
+
+[model_providers.custom]
+name = "Direct Export Codex"
+base_url = "https://direct-export.example.com/v1"
+wire_api = "responses"
+experimental_bearer_token = "sk-direct-export"
+requires_openai_auth = false
+"#;
+    let codex_path = paths.codex_live_config_path();
+    fs::write(&codex_path, codex_toml).expect("write codex config.toml");
+
+    let service = SwitchService::new(paths.clone());
+    let export_path = tmp.path().join("direct-export.json");
+    let summary = service
+        .export_providers_to_path(&export_path)
+        .expect("export directly on fresh store");
+
+    assert_eq!(summary.total_count, 1);
+    assert_eq!(summary.claude_code_count, 0);
+    assert_eq!(summary.codex_count, 1);
+    assert_eq!(
+        fs::read_to_string(&codex_path).expect("codex toml untouched"),
+        codex_toml
+    );
+    assert!(!paths.first_write_backup_dir().exists());
+}

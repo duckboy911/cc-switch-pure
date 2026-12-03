@@ -4,10 +4,6 @@ export type ProviderMode = "third_party_relay" | "official_api_key";
 
 export type ClaudeAuthField = "anthropic_auth_token" | "anthropic_api_key";
 
-export type ClaudeProviderMode = ProviderMode;
-
-export type CodexProviderMode = ProviderMode;
-
 export interface ClaudeModelConfig {
   model?: string;
   sonnet_model?: string;
