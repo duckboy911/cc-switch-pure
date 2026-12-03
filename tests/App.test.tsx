@@ -4,7 +4,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import { invoke } from "@tauri-apps/api/core";
 
 import App from "@/App";
-import type { Provider, TargetAgentSnapshot } from "@/types/provider";
+import type { ConfigDrift, Provider, TargetAgentSnapshot } from "@/types/provider";
 
 vi.mock("@tauri-apps/api/core", () => ({
   invoke: vi.fn(),
@@ -83,12 +83,14 @@ function makeOfficialProvider(
 function makeSnapshot(
   providers: Provider[],
   activeProviderId: string | null = null,
+  configDrift: ConfigDrift | null = null,
 ): TargetAgentSnapshot {
   return {
     target_agent: "claude_code",
     live_config_path: "/home/dev/.claude/settings.json",
     active_provider_id: activeProviderId,
     providers,
+    config_drift: configDrift,
   };
 }
 
@@ -709,12 +711,14 @@ function makeCodexOfficialProvider(
 function makeCodexSnapshot(
   providers: Provider[],
   activeProviderId: string | null = null,
+  configDrift: ConfigDrift | null = null,
 ): TargetAgentSnapshot {
   return {
     target_agent: "codex",
     live_config_path: "/home/dev/.codex/config.toml",
     active_provider_id: activeProviderId,
     providers,
+    config_drift: configDrift,
   };
 }
 
@@ -1056,5 +1060,145 @@ describe("CC Switch Pure — Codex 目标代理与标签页隔离", () => {
       providerId: "codex-a",
     });
     expect(screen.queryByTestId("provider-card-codex-a")).not.toBeInTheDocument();
+  });
+});
+
+describe("CC Switch Pure — 首次导入、配置漂移检测与一键重新应用", () => {
+  beforeEach(() => {
+    mockedInvoke.mockReset();
+  });
+
+  it("renders a first-run imported Active Provider with masked key and no drift banner when aligned", async () => {
+    const imported = makeRelayProvider({
+      id: "imported-1",
+      name: "当前配置 (已导入)",
+      base_url: "https://imported-relay.example.com",
+      api_key: "sk-ant-imported-secret-4321",
+    });
+
+    mockedInvoke.mockResolvedValueOnce(makeSnapshot([imported], "imported-1", null));
+
+    render(<App />);
+
+    const card = await screen.findByTestId("provider-card-imported-1");
+    expect(within(card).getByText("当前配置 (已导入)")).toBeInTheDocument();
+    expect(within(card).getByText("当前生效")).toBeInTheDocument();
+    expect(within(card).getByText("sk-a••••4321")).toBeInTheDocument();
+    expect(screen.queryByText(/sk-ant-imported-secret-4321/)).not.toBeInTheDocument();
+    expect(screen.queryByText("检测到外部修改")).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "重新应用" })).not.toBeInTheDocument();
+  });
+
+  it("detects Claude Code Config Drift on manual refresh and clears it via one-click Reapply", async () => {
+    const user = userEvent.setup();
+    const activeProvider = makeRelayProvider({
+      id: "prov-a",
+      name: "主力中转站",
+      base_url: "https://relay-a.example.com",
+    });
+    const inactiveProvider = makeRelayProvider({
+      id: "prov-b",
+      name: "备用中转站",
+      base_url: "https://relay-b.example.com",
+    });
+    const claudeDrift: ConfigDrift = {
+      kind: "owned_fields_mismatch",
+      summary: "检测到实时配置已被外部修改，与当前生效的 Provider 不一致",
+      changed_fields: ["model", "env.ANTHROPIC_BASE_URL"],
+    };
+
+    mockedInvoke
+      .mockResolvedValueOnce(makeSnapshot([activeProvider, inactiveProvider], "prov-a", null))
+      .mockResolvedValueOnce(
+        makeSnapshot([activeProvider, inactiveProvider], "prov-a", claudeDrift),
+      )
+      .mockResolvedValueOnce(makeSnapshot([activeProvider, inactiveProvider], "prov-a", null));
+
+    render(<App />);
+    await screen.findByText("主力中转站");
+    expect(screen.queryByText("检测到外部修改")).not.toBeInTheDocument();
+
+    // Clicking manual refresh reloads snapshot and reveals Config Drift on Active Provider only.
+    await user.click(screen.getByRole("button", { name: "刷新状态" }));
+
+    expect(mockedInvoke).toHaveBeenNthCalledWith(2, "get_target_agent_snapshot", {
+      targetAgent: "claude_code",
+    });
+
+    const activeCard = screen.getByTestId("provider-card-prov-a");
+    expect(await within(activeCard).findByText("检测到外部修改")).toBeInTheDocument();
+    expect(
+      within(activeCard).getByText("检测到实时配置已被外部修改，与当前生效的 Provider 不一致"),
+    ).toBeInTheDocument();
+    expect(within(activeCard).getByText("model")).toBeInTheDocument();
+    expect(within(activeCard).getByText("env.ANTHROPIC_BASE_URL")).toBeInTheDocument();
+
+    const inactiveCard = screen.getByTestId("provider-card-prov-b");
+    expect(within(inactiveCard).queryByText("检测到外部修改")).not.toBeInTheDocument();
+    expect(within(inactiveCard).queryByRole("button", { name: "重新应用" })).not.toBeInTheDocument();
+
+    // Clicking one-click Reapply restores Owned Fields and clears the drift banner.
+    await user.click(within(activeCard).getByRole("button", { name: "重新应用" }));
+
+    expect(mockedInvoke).toHaveBeenNthCalledWith(3, "reapply_active_provider", {
+      targetAgent: "claude_code",
+    });
+
+    await waitFor(() => {
+      expect(screen.queryByText("检测到外部修改")).not.toBeInTheDocument();
+    });
+    expect(screen.queryByRole("button", { name: "重新应用" })).not.toBeInTheDocument();
+    expect(screen.getByText("已重新应用「主力中转站」的受管字段")).toBeInTheDocument();
+  });
+
+  it("shows Codex Config Drift on tab switch, preserves drift if Reapply fails, and clears on retry", async () => {
+    const user = userEvent.setup();
+    const codexOfficial = makeCodexOfficialProvider({
+      id: "codex-off",
+      name: "OpenAI 官方",
+      model: "gpt-5.4",
+    });
+    const codexDrift: ConfigDrift = {
+      kind: "owned_fields_mismatch",
+      summary: "检测到实时配置已被外部修改，与当前生效的 Provider 不一致",
+      changed_fields: ["model_provider", "auth.json: OPENAI_API_KEY"],
+    };
+
+    mockedInvoke
+      .mockResolvedValueOnce(makeSnapshot([], null, null))
+      .mockResolvedValueOnce(makeCodexSnapshot([codexOfficial], "codex-off", codexDrift))
+      .mockRejectedValueOnce(
+        "实时配置文件语法错误（/home/dev/.codex/config.toml 第 2 行第 1 列），已中止写入以保护原文件",
+      )
+      .mockResolvedValueOnce(makeCodexSnapshot([codexOfficial], "codex-off", null));
+
+    render(<App />);
+    await screen.findByText("尚未添加 Claude Code Provider");
+
+    await user.click(screen.getByRole("tab", { name: "Codex" }));
+
+    const codexCard = await screen.findByTestId("provider-card-codex-off");
+    expect(within(codexCard).getByText("检测到外部修改")).toBeInTheDocument();
+    expect(within(codexCard).getByText("model_provider")).toBeInTheDocument();
+    expect(within(codexCard).getByText("auth.json: OPENAI_API_KEY")).toBeInTheDocument();
+
+    // Failed Reapply surfaces backend error and keeps the drift notice visible.
+    await user.click(within(codexCard).getByRole("button", { name: "重新应用" }));
+
+    expect(
+      await screen.findByText(/实时配置文件语法错误.*config\.toml.*已中止写入以保护原文件/),
+    ).toBeInTheDocument();
+    expect(within(codexCard).getByText("检测到外部修改")).toBeInTheDocument();
+
+    // Retrying Reapply succeeds and clears the drift state.
+    await user.click(within(codexCard).getByRole("button", { name: "重新应用" }));
+
+    expect(mockedInvoke).toHaveBeenNthCalledWith(4, "reapply_active_provider", {
+      targetAgent: "codex",
+    });
+    await waitFor(() => {
+      expect(within(codexCard).queryByText("检测到外部修改")).not.toBeInTheDocument();
+    });
+    expect(screen.getByText("已重新应用「OpenAI 官方」的受管字段")).toBeInTheDocument();
   });
 });

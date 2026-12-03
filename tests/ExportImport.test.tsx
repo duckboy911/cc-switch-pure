@@ -80,6 +80,7 @@ function makeClaudeSnapshot(
     live_config_path: "/home/dev/.claude/settings.json",
     active_provider_id: activeProviderId,
     providers,
+    config_drift: null,
   };
 }
 
@@ -92,6 +93,7 @@ function makeCodexSnapshot(
     live_config_path: "/home/dev/.codex/config.toml",
     active_provider_id: activeProviderId,
     providers,
+    config_drift: null,
   };
 }
 

@@ -2,9 +2,13 @@ use std::path::Path;
 
 use serde_json::{Map, Value};
 
-use super::domain::{ClaudeAuthField, ClaudeModelConfig, ClaudeProviderSettings};
+use super::domain::{
+    ClaudeAuthField, ClaudeModelConfig, ClaudeProviderSettings, ConfigDrift, ConfigDriftKind,
+};
 use super::error::CoreError;
-use super::json_patch::{patch_json_object, remove_key, set_string_in_place};
+use super::json_patch::{
+    parse_json_object_optional, patch_json_object, remove_key, set_string_in_place,
+};
 
 pub const CLAUDE_ENV_BASE_URL: &str = "ANTHROPIC_BASE_URL";
 pub const CLAUDE_ENV_AUTH_TOKEN: &str = "ANTHROPIC_AUTH_TOKEN";
@@ -52,6 +56,174 @@ pub fn validate_and_normalize_claude_settings(
                 api_key: trimmed_key.to_string(),
                 models: models.normalized(),
             })
+        }
+    }
+}
+
+pub fn scan_claude_live_config(
+    path: &Path,
+    current: Option<&[u8]>,
+) -> Option<ClaudeProviderSettings> {
+    let root = parse_json_object_optional(path, current).ok()??;
+    let env = root.get("env")?.as_object()?;
+
+    let base_url = get_non_empty_json_string(env, CLAUDE_ENV_BASE_URL);
+    let auth_token = get_non_empty_json_string(env, CLAUDE_ENV_AUTH_TOKEN);
+    let api_key = get_non_empty_json_string(env, CLAUDE_ENV_API_KEY);
+    let models = ClaudeModelConfig {
+        model: get_non_empty_json_string(env, CLAUDE_ENV_MODEL),
+        sonnet_model: get_non_empty_json_string(env, CLAUDE_ENV_SONNET_MODEL),
+        opus_model: get_non_empty_json_string(env, CLAUDE_ENV_OPUS_MODEL),
+        haiku_model: get_non_empty_json_string(env, CLAUDE_ENV_HAIKU_MODEL),
+        small_fast_model: get_non_empty_json_string(env, CLAUDE_ENV_SMALL_FAST_MODEL),
+    };
+
+    if let Some(url) = base_url {
+        if !is_valid_http_url(&url) {
+            return None;
+        }
+        if let Some(token) = auth_token {
+            return Some(ClaudeProviderSettings::ThirdPartyRelay {
+                base_url: url,
+                api_key: token,
+                auth_field: ClaudeAuthField::AnthropicAuthToken,
+                models,
+            });
+        }
+        if let Some(key) = api_key {
+            return Some(ClaudeProviderSettings::ThirdPartyRelay {
+                base_url: url,
+                api_key: key,
+                auth_field: ClaudeAuthField::AnthropicApiKey,
+                models,
+            });
+        }
+        return None;
+    }
+
+    api_key.map(|key| ClaudeProviderSettings::OfficialApiKey {
+        api_key: key,
+        models,
+    })
+}
+
+fn get_non_empty_json_string(map: &Map<String, Value>, key: &str) -> Option<String> {
+    map.get(key)
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
+pub fn detect_claude_config_drift(
+    path: &Path,
+    current: Result<Option<Vec<u8>>, CoreError>,
+    settings: &ClaudeProviderSettings,
+) -> Option<ConfigDrift> {
+    let bytes = match current {
+        Ok(Some(bytes)) => bytes,
+        Ok(None) => {
+            return Some(ConfigDrift {
+                kind: ConfigDriftKind::LiveConfigMissing,
+                summary: "检测到实时配置文件缺失，与当前生效的 Provider 不一致".to_string(),
+                changed_fields: vec!["settings.json".to_string()],
+            });
+        }
+        Err(_) => {
+            let msg = "检测到实时配置文件无法读取，无法对齐当前 Provider";
+            return Some(unreadable_claude_drift(msg));
+        }
+    };
+
+    let Ok(Some(root)) = parse_json_object_optional(path, Some(&bytes)) else {
+        let msg = "检测到实时配置语法错误或结构无效，无法对齐当前 Provider";
+        return Some(unreadable_claude_drift(msg));
+    };
+
+    let env = match root.get("env") {
+        None => None,
+        Some(Value::Object(map)) => Some(map),
+        Some(_) => {
+            let msg = "检测到实时配置 env 字段结构无效，无法对齐当前 Provider";
+            return Some(unreadable_claude_drift(msg));
+        }
+    };
+
+    let mut changed_fields = Vec::new();
+    if root.contains_key(CLAUDE_TOP_LEVEL_MODEL) {
+        changed_fields.push(CLAUDE_TOP_LEVEL_MODEL.to_string());
+    }
+
+    for (key, expected) in expected_claude_owned_env(settings) {
+        let actual = env.and_then(|map| map.get(key));
+        let matches = match expected.as_deref() {
+            Some(exp) => actual.and_then(Value::as_str) == Some(exp),
+            None => actual.is_none(),
+        };
+        if !matches {
+            changed_fields.push(format!("env.{key}"));
+        }
+    }
+
+    if changed_fields.is_empty() {
+        None
+    } else {
+        Some(ConfigDrift {
+            kind: ConfigDriftKind::OwnedFieldsMismatch,
+            summary: "检测到实时配置已被外部修改，与当前生效的 Provider 不一致".to_string(),
+            changed_fields,
+        })
+    }
+}
+
+fn unreadable_claude_drift(summary: &str) -> ConfigDrift {
+    ConfigDrift {
+        kind: ConfigDriftKind::LiveConfigUnreadable,
+        summary: summary.to_string(),
+        changed_fields: Vec::new(),
+    }
+}
+
+fn expected_claude_owned_env(
+    settings: &ClaudeProviderSettings,
+) -> [(&'static str, Option<String>); 8] {
+    match settings {
+        ClaudeProviderSettings::ThirdPartyRelay {
+            base_url,
+            api_key,
+            auth_field,
+            models,
+        } => {
+            let normalized_models = models.normalized();
+            let trimmed_url = Some(base_url.trim().to_string());
+            let trimmed_key = Some(api_key.trim().to_string());
+            let (auth_token, api_key_val) = match auth_field {
+                ClaudeAuthField::AnthropicAuthToken => (trimmed_key, None),
+                ClaudeAuthField::AnthropicApiKey => (None, trimmed_key),
+            };
+            [
+                (CLAUDE_ENV_BASE_URL, trimmed_url),
+                (CLAUDE_ENV_AUTH_TOKEN, auth_token),
+                (CLAUDE_ENV_API_KEY, api_key_val),
+                (CLAUDE_ENV_MODEL, normalized_models.model),
+                (CLAUDE_ENV_SONNET_MODEL, normalized_models.sonnet_model),
+                (CLAUDE_ENV_OPUS_MODEL, normalized_models.opus_model),
+                (CLAUDE_ENV_HAIKU_MODEL, normalized_models.haiku_model),
+                (CLAUDE_ENV_SMALL_FAST_MODEL, normalized_models.small_fast_model),
+            ]
+        }
+        ClaudeProviderSettings::OfficialApiKey { api_key, models } => {
+            let normalized_models = models.normalized();
+            [
+                (CLAUDE_ENV_BASE_URL, None),
+                (CLAUDE_ENV_AUTH_TOKEN, None),
+                (CLAUDE_ENV_API_KEY, Some(api_key.trim().to_string())),
+                (CLAUDE_ENV_MODEL, normalized_models.model),
+                (CLAUDE_ENV_SONNET_MODEL, normalized_models.sonnet_model),
+                (CLAUDE_ENV_OPUS_MODEL, normalized_models.opus_model),
+                (CLAUDE_ENV_HAIKU_MODEL, normalized_models.haiku_model),
+                (CLAUDE_ENV_SMALL_FAST_MODEL, normalized_models.small_fast_model),
+            ]
         }
     }
 }

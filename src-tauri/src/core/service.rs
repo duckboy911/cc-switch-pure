@@ -4,13 +4,17 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use uuid::Uuid;
 
-use super::claude::{patch_claude_live_config, validate_and_normalize_claude_settings};
+use super::claude::{
+    detect_claude_config_drift, patch_claude_live_config, scan_claude_live_config,
+    validate_and_normalize_claude_settings,
+};
 use super::codex::{
-    patch_codex_auth_config, patch_codex_live_config, validate_and_normalize_codex_settings,
+    detect_codex_config_drift, patch_codex_auth_config, patch_codex_live_config,
+    scan_codex_live_config, validate_and_normalize_codex_settings,
 };
 use super::domain::{
-    CodexProviderSettings, CreateProviderInput, Provider, ProviderSpec, TargetAgent,
-    TargetAgentSnapshot, UpdateProviderInput,
+    CodexProviderSettings, ConfigDrift, CreateProviderInput, Provider, ProviderSpec, TargetAgent,
+    TargetAgentSnapshot, UpdateProviderInput, DEFAULT_IMPORTED_PROVIDER_NAME,
 };
 use super::error::CoreError;
 use super::export_import::{self, ExportProvidersResult, ImportProvidersResult};
@@ -40,8 +44,27 @@ impl SwitchService {
         &self,
         target_agent: TargetAgent,
     ) -> Result<TargetAgentSnapshot, CoreError> {
+        let _agent_guard = self.lock_agent(target_agent);
         let _store_guard = lock_unpoisoned(&self.store_lock);
-        let store = store::load_store(&self.paths.store_file())?;
+        let store_path = self.paths.store_file();
+        let mut store = store::load_store(&store_path)?;
+
+        let has_providers = store
+            .providers
+            .iter()
+            .any(|p| p.target_agent() == target_agent);
+        let imported = if has_providers {
+            None
+        } else {
+            self.scan_live_config_for_import(target_agent)
+        };
+        if let Some(provider) = imported {
+            let imported_id = provider.id.clone();
+            store.providers.push(provider);
+            store.active_providers.insert(target_agent, imported_id);
+            store::save_store(&store_path, &store)?;
+        }
+
         Ok(self.build_snapshot(&store, target_agent))
     }
 
@@ -224,6 +247,33 @@ impl SwitchService {
         Ok(self.build_snapshot(&store, target_agent))
     }
 
+    pub fn reapply_active_provider(
+        &self,
+        target_agent: TargetAgent,
+    ) -> Result<TargetAgentSnapshot, CoreError> {
+        let _agent_guard = self.lock_agent(target_agent);
+
+        let active_provider = {
+            let _store_guard = lock_unpoisoned(&self.store_lock);
+            let store = store::load_store(&self.paths.store_file())?;
+            let Some(active_id) = store.active_providers.get(&target_agent) else {
+                let label = target_agent.as_label().to_string();
+                return Err(CoreError::NoActiveProvider(label));
+            };
+            store
+                .providers
+                .into_iter()
+                .find(|p| p.id == active_id.as_str() && p.target_agent() == target_agent)
+                .ok_or_else(|| CoreError::ProviderNotFound(active_id.clone()))?
+        };
+
+        self.apply_provider_to_live_config(target_agent, &active_provider)?;
+
+        let _store_guard = lock_unpoisoned(&self.store_lock);
+        let store = store::load_store(&self.paths.store_file())?;
+        Ok(self.build_snapshot(&store, target_agent))
+    }
+
     pub fn export_providers_json(&self) -> Result<String, CoreError> {
         let _store_guard = lock_unpoisoned(&self.store_lock);
         let store = store::load_store(&self.paths.store_file())?;
@@ -261,6 +311,74 @@ impl SwitchService {
     ) -> Result<ImportProvidersResult, CoreError> {
         let raw_json = export_import::read_export_file(source_path)?;
         self.import_providers_json(&raw_json)
+    }
+
+    fn scan_live_config_for_import(&self, target_agent: TargetAgent) -> Option<Provider> {
+        match target_agent {
+            TargetAgent::ClaudeCode => {
+                let live_path = self.paths.claude_live_config_path();
+                let bytes = read_live_config(&live_path).ok().flatten();
+                let settings = scan_claude_live_config(&live_path, bytes.as_deref())?;
+                Some(Provider {
+                    id: Uuid::new_v4().to_string(),
+                    name: DEFAULT_IMPORTED_PROVIDER_NAME.to_string(),
+                    spec: ProviderSpec::ClaudeCode(settings),
+                })
+            }
+            TargetAgent::Codex => {
+                let config_path = self.paths.codex_live_config_path();
+                let auth_path = self.paths.codex_auth_config_path();
+                let config_bytes = read_live_config(&config_path).ok()?;
+                let auth_bytes = read_live_config(&auth_path).ok().flatten();
+                let scanned = scan_codex_live_config(
+                    &config_path,
+                    config_bytes.as_deref(),
+                    &auth_path,
+                    auth_bytes.as_deref(),
+                )?;
+                Some(Provider {
+                    id: Uuid::new_v4().to_string(),
+                    name: scanned
+                        .name
+                        .unwrap_or_else(|| DEFAULT_IMPORTED_PROVIDER_NAME.to_string()),
+                    spec: ProviderSpec::Codex(scanned.settings),
+                })
+            }
+        }
+    }
+
+    fn detect_active_config_drift(
+        &self,
+        store: &ProviderStoreData,
+        target_agent: TargetAgent,
+    ) -> Option<ConfigDrift> {
+        let active_id = store.active_providers.get(&target_agent)?;
+        let active = store
+            .providers
+            .iter()
+            .find(|p| p.id == active_id.as_str() && p.target_agent() == target_agent)?;
+
+        match (target_agent, &active.spec) {
+            (TargetAgent::ClaudeCode, ProviderSpec::ClaudeCode(settings)) => {
+                let live_path = self.paths.claude_live_config_path();
+                let current = read_live_config(&live_path);
+                detect_claude_config_drift(&live_path, current, settings)
+            }
+            (TargetAgent::Codex, ProviderSpec::Codex(settings)) => {
+                let config_path = self.paths.codex_live_config_path();
+                let auth_path = self.paths.codex_auth_config_path();
+                let config_result = read_live_config(&config_path);
+                let auth_result = read_live_config(&auth_path);
+                detect_codex_config_drift(
+                    &config_path,
+                    config_result,
+                    &auth_path,
+                    auth_result,
+                    settings,
+                )
+            }
+            _ => None,
+        }
     }
 
     fn apply_provider_to_live_config(
@@ -373,12 +491,14 @@ impl SwitchService {
             .live_config_path(target_agent)
             .to_string_lossy()
             .into_owned();
+        let config_drift = self.detect_active_config_drift(store, target_agent);
 
         TargetAgentSnapshot {
             target_agent,
             live_config_path,
             active_provider_id,
             providers,
+            config_drift,
         }
     }
 

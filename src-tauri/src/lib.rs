@@ -23,6 +23,7 @@ pub fn run() {
             commands::duplicate_provider,
             commands::delete_provider,
             commands::switch_provider,
+            commands::reapply_active_provider,
             commands::export_providers,
             commands::import_providers,
         ])

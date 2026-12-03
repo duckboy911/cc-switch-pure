@@ -57,6 +57,7 @@ pub(crate) fn normalize_optional(value: Option<&str>) -> Option<String> {
 }
 
 pub const DEFAULT_CODEX_WIRE_API: &str = "responses";
+pub const DEFAULT_IMPORTED_PROVIDER_NAME: &str = "当前配置 (已导入)";
 
 fn default_codex_wire_api() -> String {
     DEFAULT_CODEX_WIRE_API.to_string()
@@ -143,10 +144,27 @@ pub struct UpdateProviderInput {
     pub spec: ProviderSpec,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ConfigDriftKind {
+    OwnedFieldsMismatch,
+    LiveConfigMissing,
+    LiveConfigUnreadable,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConfigDrift {
+    pub kind: ConfigDriftKind,
+    pub summary: String,
+    #[serde(default)]
+    pub changed_fields: Vec<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TargetAgentSnapshot {
     pub target_agent: TargetAgent,
     pub live_config_path: String,
     pub active_provider_id: Option<String>,
     pub providers: Vec<Provider>,
+    pub config_drift: Option<ConfigDrift>,
 }

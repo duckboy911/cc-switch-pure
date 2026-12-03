@@ -1,12 +1,16 @@
 use std::path::Path;
 
 use serde_json::{Map, Value as JsonValue};
-use toml_edit::{DocumentMut, Item, Table, Value as TomlValue};
+use toml_edit::{DocumentMut, InlineTable, Item, Table, Value as TomlValue};
 
 use super::claude::is_valid_http_url;
-use super::domain::{normalize_optional, CodexProviderSettings, DEFAULT_CODEX_WIRE_API};
+use super::domain::{
+    normalize_optional, CodexProviderSettings, ConfigDrift, ConfigDriftKind, DEFAULT_CODEX_WIRE_API,
+};
 use super::error::CoreError;
-use super::json_patch::{decode_utf8, patch_json_object, set_string_in_place};
+use super::json_patch::{
+    decode_utf8, parse_json_object_optional, patch_json_object, set_string_in_place,
+};
 
 pub const CODEX_KEY_MODEL_PROVIDER: &str = "model_provider";
 pub const CODEX_KEY_MODEL: &str = "model";
@@ -92,6 +96,415 @@ pub fn validate_and_normalize_codex_settings(
                 model_reasoning_effort: normalize_optional(model_reasoning_effort.as_deref()),
             })
         }
+    }
+}
+
+pub struct ScannedCodexProvider {
+    pub name: Option<String>,
+    pub settings: CodexProviderSettings,
+}
+
+#[derive(Clone, Copy)]
+enum CodexTableRef<'a> {
+    Table(&'a Table),
+    Inline(&'a InlineTable),
+}
+
+impl<'a> CodexTableRef<'a> {
+    fn get_str(&self, key: &str) -> Option<&'a str> {
+        match self {
+            Self::Table(table) => table.get(key).and_then(Item::as_str),
+            Self::Inline(inline) => inline.get(key).and_then(TomlValue::as_str),
+        }
+    }
+
+    fn get_optional_bool(&self, key: &str) -> Option<bool> {
+        match self {
+            Self::Table(table) => match table.get(key) {
+                None => Some(false),
+                Some(item) => item.as_bool(),
+            },
+            Self::Inline(inline) => match inline.get(key) {
+                None => Some(false),
+                Some(val) => val.as_bool(),
+            },
+        }
+    }
+
+    fn contains_key(&self, key: &str) -> bool {
+        match self {
+            Self::Table(table) => table.get(key).is_some(),
+            Self::Inline(inline) => inline.get(key).is_some(),
+        }
+    }
+
+    fn get_subtable(&self, key: &str) -> Result<Option<CodexTableRef<'a>>, ()> {
+        match self {
+            Self::Table(table) => match table.get(key) {
+                None => Ok(None),
+                Some(Item::Table(sub)) => Ok(Some(CodexTableRef::Table(sub))),
+                Some(Item::Value(TomlValue::InlineTable(sub))) => {
+                    Ok(Some(CodexTableRef::Inline(sub)))
+                }
+                Some(_) => Err(()),
+            },
+            Self::Inline(inline) => match inline.get(key) {
+                None => Ok(None),
+                Some(TomlValue::InlineTable(sub)) => Ok(Some(CodexTableRef::Inline(sub))),
+                Some(_) => Err(()),
+            },
+        }
+    }
+}
+
+pub fn scan_codex_live_config(
+    config_path: &Path,
+    config_bytes: Option<&[u8]>,
+    auth_path: &Path,
+    auth_bytes: Option<&[u8]>,
+) -> Option<ScannedCodexProvider> {
+    let (doc, _) = match config_bytes {
+        Some(bytes) => parse_toml_document(config_path, Some(bytes)).ok()?,
+        None => (DocumentMut::new(), false),
+    };
+    let auth_result = parse_json_object_optional(auth_path, auth_bytes);
+    let auth_api_key = auth_result
+        .as_ref()
+        .ok()
+        .and_then(Option::as_ref)
+        .and_then(|map| get_non_empty_json_string(map, CODEX_AUTH_OPENAI_API_KEY));
+
+    let model = normalize_optional(doc.get(CODEX_KEY_MODEL).and_then(Item::as_str));
+    let raw_effort = doc
+        .get(CODEX_KEY_MODEL_REASONING_EFFORT)
+        .and_then(Item::as_str);
+    let model_reasoning_effort = normalize_optional(raw_effort);
+    let raw_provider = doc.get(CODEX_KEY_MODEL_PROVIDER).and_then(Item::as_str);
+    let model_provider = normalize_optional(raw_provider);
+
+    if let Some(provider_id) = model_provider.as_deref().filter(|id| *id != "openai") {
+        let providers_table = get_model_providers_table(&doc).ok()??;
+        let active_table = providers_table.get_subtable(provider_id).ok()??;
+
+        let base_url = normalize_optional(active_table.get_str("base_url"))?;
+        if !is_valid_http_url(&base_url) {
+            return None;
+        }
+        let table_bearer = active_table.get_str("experimental_bearer_token");
+        let top_bearer = doc.get("experimental_bearer_token").and_then(Item::as_str);
+        let api_key = normalize_optional(table_bearer)
+            .or_else(|| normalize_optional(top_bearer))
+            .or(auth_api_key)?;
+        let wire_api = parse_scanned_wire_api(active_table.get_str("wire_api"))?;
+        let name = normalize_optional(active_table.get_str("name"));
+
+        return Some(ScannedCodexProvider {
+            name,
+            settings: CodexProviderSettings::ThirdPartyRelay {
+                base_url,
+                api_key,
+                wire_api,
+                model,
+                model_reasoning_effort,
+            },
+        });
+    }
+
+    let openai_url = normalize_optional(doc.get("openai_base_url").and_then(Item::as_str));
+    let top_url = normalize_optional(doc.get("base_url").and_then(Item::as_str));
+    let legacy_url = openai_url.or(top_url);
+    if let Some(url) = legacy_url {
+        if !is_valid_http_url(&url) {
+            return None;
+        }
+        let top_bearer = doc.get("experimental_bearer_token").and_then(Item::as_str);
+        let api_key = normalize_optional(top_bearer).or(auth_api_key)?;
+        let raw_wire = doc.get("wire_api").and_then(Item::as_str);
+        let wire_api = parse_scanned_wire_api(raw_wire)?;
+
+        return Some(ScannedCodexProvider {
+            name: None,
+            settings: CodexProviderSettings::ThirdPartyRelay {
+                base_url: url,
+                api_key,
+                wire_api,
+                model,
+                model_reasoning_effort,
+            },
+        });
+    }
+
+    let auth_map = auth_result.ok()??;
+    let api_key = get_non_empty_json_string(&auth_map, CODEX_AUTH_OPENAI_API_KEY)?;
+    Some(ScannedCodexProvider {
+        name: None,
+        settings: CodexProviderSettings::OfficialApiKey {
+            api_key,
+            model,
+            model_reasoning_effort,
+        },
+    })
+}
+
+fn get_model_providers_table(doc: &DocumentMut) -> Result<Option<CodexTableRef<'_>>, ()> {
+    match doc.get(CODEX_TABLE_MODEL_PROVIDERS) {
+        None => Ok(None),
+        Some(Item::Table(table)) => Ok(Some(CodexTableRef::Table(table))),
+        Some(Item::Value(TomlValue::InlineTable(inline))) => {
+            Ok(Some(CodexTableRef::Inline(inline)))
+        }
+        Some(_) => Err(()),
+    }
+}
+
+fn parse_scanned_wire_api(raw: Option<&str>) -> Option<String> {
+    match normalize_optional(raw) {
+        Some(wire) if wire.chars().any(char::is_whitespace) => None,
+        Some(wire) => Some(wire),
+        None => Some(DEFAULT_CODEX_WIRE_API.to_string()),
+    }
+}
+
+fn get_non_empty_json_string(map: &Map<String, JsonValue>, key: &str) -> Option<String> {
+    map.get(key)
+        .and_then(JsonValue::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
+pub fn detect_codex_config_drift(
+    config_path: &Path,
+    config_result: Result<Option<Vec<u8>>, CoreError>,
+    auth_path: &Path,
+    auth_result: Result<Option<Vec<u8>>, CoreError>,
+    settings: &CodexProviderSettings,
+) -> Option<ConfigDrift> {
+    let (expected_model, expected_effort) = match settings {
+        CodexProviderSettings::ThirdPartyRelay {
+            model,
+            model_reasoning_effort,
+            ..
+        }
+        | CodexProviderSettings::OfficialApiKey {
+            model,
+            model_reasoning_effort,
+            ..
+        } => (
+            normalize_optional(model.as_deref()),
+            normalize_optional(model_reasoning_effort.as_deref()),
+        ),
+    };
+
+    let doc = match config_result {
+        Ok(Some(bytes)) => match parse_toml_document(config_path, Some(&bytes)) {
+            Ok((doc, _)) => doc,
+            Err(_) => {
+                let msg = "检测到 config.toml 语法错误，无法对齐当前 Provider";
+                return Some(unreadable_codex_drift(msg));
+            }
+        },
+        Ok(None) => {
+            let is_relay = matches!(settings, CodexProviderSettings::ThirdPartyRelay { .. });
+            let needs_config = is_relay || expected_model.is_some() || expected_effort.is_some();
+            if needs_config {
+                let summary = "检测到 Codex config.toml 缺失，与当前 Provider 不一致";
+                return Some(ConfigDrift {
+                    kind: ConfigDriftKind::LiveConfigMissing,
+                    summary: summary.to_string(),
+                    changed_fields: vec!["config.toml".to_string()],
+                });
+            }
+            DocumentMut::new()
+        }
+        Err(_) => {
+            let msg = "检测到 config.toml 无法读取，无法对齐当前 Provider";
+            return Some(unreadable_codex_drift(msg));
+        }
+    };
+
+    let mut changed_fields = Vec::new();
+    for legacy_key in CODEX_LEGACY_TOP_LEVEL_KEYS {
+        if doc.get(legacy_key).is_some() {
+            changed_fields.push(legacy_key.to_string());
+        }
+    }
+
+    if !toml_optional_str_matches(doc.get(CODEX_KEY_MODEL), expected_model.as_deref()) {
+        changed_fields.push(CODEX_KEY_MODEL.to_string());
+    }
+    if !toml_optional_str_matches(
+        doc.get(CODEX_KEY_MODEL_REASONING_EFFORT),
+        expected_effort.as_deref(),
+    ) {
+        changed_fields.push(CODEX_KEY_MODEL_REASONING_EFFORT.to_string());
+    }
+
+    let Ok(providers_table) = get_model_providers_table(&doc) else {
+        let msg = "检测到 config.toml 中 model_providers 无效，无法对齐当前 Provider";
+        return Some(unreadable_codex_drift(msg));
+    };
+
+    let early_drift = match settings {
+        CodexProviderSettings::ThirdPartyRelay {
+            base_url,
+            api_key,
+            wire_api,
+            ..
+        } => collect_codex_relay_drift(
+            &doc,
+            providers_table,
+            auth_result,
+            CodexRelayFields {
+                base_url,
+                api_key,
+                wire_api,
+            },
+            &mut changed_fields,
+        ),
+        CodexProviderSettings::OfficialApiKey { api_key, .. } => collect_codex_official_drift(
+            &doc,
+            providers_table,
+            auth_path,
+            auth_result,
+            api_key,
+            &mut changed_fields,
+        ),
+    };
+    if let Some(drift) = early_drift {
+        return Some(drift);
+    }
+
+    if changed_fields.is_empty() {
+        None
+    } else {
+        Some(ConfigDrift {
+            kind: ConfigDriftKind::OwnedFieldsMismatch,
+            summary: "检测到实时配置已被外部修改，与当前生效的 Provider 不一致".to_string(),
+            changed_fields,
+        })
+    }
+}
+
+struct CodexRelayFields<'a> {
+    base_url: &'a str,
+    api_key: &'a str,
+    wire_api: &'a str,
+}
+
+fn collect_codex_relay_drift(
+    doc: &DocumentMut,
+    providers_table: Option<CodexTableRef<'_>>,
+    auth_result: Result<Option<Vec<u8>>, CoreError>,
+    relay: CodexRelayFields<'_>,
+    changed_fields: &mut Vec<String>,
+) -> Option<ConfigDrift> {
+    let current_provider = doc.get(CODEX_KEY_MODEL_PROVIDER).and_then(Item::as_str);
+    if current_provider != Some(CODEX_PROVIDER_CUSTOM) {
+        changed_fields.push(CODEX_KEY_MODEL_PROVIDER.to_string());
+    }
+
+    let custom_table = match providers_table {
+        Some(table) => match table.get_subtable(CODEX_PROVIDER_CUSTOM) {
+            Ok(sub) => sub,
+            Err(()) => {
+                let msg = "检测到 model_providers.custom 结构无效，无法对齐当前 Provider";
+                return Some(unreadable_codex_drift(msg));
+            }
+        },
+        None => None,
+    };
+
+    let Some(custom) = custom_table else {
+        changed_fields.push("model_providers.custom".to_string());
+        return None;
+    };
+
+    if custom.get_str("base_url") != Some(relay.base_url.trim()) {
+        changed_fields.push("model_providers.custom.base_url".to_string());
+    }
+    let expected_wire = if relay.wire_api.trim().is_empty() {
+        DEFAULT_CODEX_WIRE_API
+    } else {
+        relay.wire_api.trim()
+    };
+    if custom.get_str("wire_api") != Some(expected_wire) {
+        changed_fields.push("model_providers.custom.wire_api".to_string());
+    }
+    if custom.get_str("experimental_bearer_token") != Some(relay.api_key.trim()) {
+        let field = "model_providers.custom.experimental_bearer_token";
+        changed_fields.push(field.to_string());
+    }
+    let auth_bytes = auth_result.ok().flatten();
+    let expected_requires = codex_requires_openai_auth(doc, auth_bytes.as_deref());
+    if custom.get_optional_bool("requires_openai_auth") != Some(expected_requires) {
+        let field = "model_providers.custom.requires_openai_auth";
+        changed_fields.push(field.to_string());
+    }
+    None
+}
+
+fn collect_codex_official_drift(
+    doc: &DocumentMut,
+    providers_table: Option<CodexTableRef<'_>>,
+    auth_path: &Path,
+    auth_result: Result<Option<Vec<u8>>, CoreError>,
+    api_key: &str,
+    changed_fields: &mut Vec<String>,
+) -> Option<ConfigDrift> {
+    let invalid_provider = doc
+        .get(CODEX_KEY_MODEL_PROVIDER)
+        .is_some_and(|item| item.as_str() != Some("openai"));
+    if invalid_provider {
+        changed_fields.push(CODEX_KEY_MODEL_PROVIDER.to_string());
+    }
+    let has_custom = providers_table.is_some_and(|t| t.contains_key(CODEX_PROVIDER_CUSTOM));
+    if has_custom {
+        changed_fields.push("model_providers.custom".to_string());
+    }
+
+    let auth_bytes = match auth_result {
+        Ok(Some(bytes)) => bytes,
+        Ok(None) => {
+            let summary = "检测到 Codex auth.json 缺失，与当前 Provider 不一致";
+            return Some(ConfigDrift {
+                kind: ConfigDriftKind::LiveConfigMissing,
+                summary: summary.to_string(),
+                changed_fields: vec!["auth.json".to_string()],
+            });
+        }
+        Err(_) => {
+            let msg = "检测到 Codex auth.json 无法读取，无法对齐当前 Provider";
+            return Some(unreadable_codex_drift(msg));
+        }
+    };
+
+    let parsed_auth = parse_json_object_optional(auth_path, Some(&auth_bytes));
+    let Ok(Some(auth_map)) = parsed_auth else {
+        let msg = "检测到 Codex auth.json 语法或结构无效，无法对齐当前 Provider";
+        return Some(unreadable_codex_drift(msg));
+    };
+    let actual_key = auth_map
+        .get(CODEX_AUTH_OPENAI_API_KEY)
+        .and_then(JsonValue::as_str);
+    if actual_key != Some(api_key.trim()) {
+        changed_fields.push("auth.json: OPENAI_API_KEY".to_string());
+    }
+    None
+}
+
+fn toml_optional_str_matches(item: Option<&Item>, expected: Option<&str>) -> bool {
+    match expected {
+        Some(exp) => item.and_then(Item::as_str) == Some(exp),
+        None => item.is_none(),
+    }
+}
+
+fn unreadable_codex_drift(summary: &str) -> ConfigDrift {
+    ConfigDrift {
+        kind: ConfigDriftKind::LiveConfigUnreadable,
+        summary: summary.to_string(),
+        changed_fields: Vec::new(),
     }
 }
 

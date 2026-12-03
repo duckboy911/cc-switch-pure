@@ -61,6 +61,14 @@ export async function switchProvider(
   });
 }
 
+export async function reapplyActiveProvider(
+  targetAgent: TargetAgent,
+): Promise<TargetAgentSnapshot> {
+  return invoke<TargetAgentSnapshot>("reapply_active_provider", {
+    targetAgent,
+  });
+}
+
 export function formatInvokeError(err: unknown): string {
   if (typeof err === "string") {
     return err;
