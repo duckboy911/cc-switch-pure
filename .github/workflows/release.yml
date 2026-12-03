@@ -1,0 +1,113 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Optional version label for dry-run artifacts (defaults to v<tauri.conf.json version>)"
+        required: false
+        default: ""
+        type: string
+
+concurrency:
+  group: release-${{ github.event_name }}-${{ github.ref_name }}
+  cancel-in-progress: true
+
+jobs:
+  checks:
+    name: Checks
+    permissions:
+      contents: read
+    uses: ./.github/workflows/checks.yml
+
+  build-bundles:
+    name: Build Bundles
+    needs: checks
+    permissions:
+      contents: read
+    uses: ./.github/workflows/build-bundles.yml
+    with:
+      version: ${{ inputs.version || '' }}
+
+  publish-release:
+    name: Checksums & GitHub Release
+    needs: build-bundles
+    runs-on: ubuntu-22.04
+    permissions:
+      contents: write
+    steps:
+      - name: Download Linux and Windows bundle artifacts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: cc-switch-pure-*
+          path: release-assets
+          merge-multiple: true
+
+      - name: Verify artifacts and generate SHA256SUMS.txt
+        run: |
+          set -euo pipefail
+          cd release-assets
+          shopt -s nullglob
+          deb_files=(*.deb)
+          appimage_files=(*.AppImage)
+          msi_files=(*.msi)
+          zip_files=(*-Portable.zip)
+
+          if [ "${#deb_files[@]}" -ne 1 ] || [ "${#appimage_files[@]}" -ne 1 ] || [ "${#msi_files[@]}" -ne 1 ] || [ "${#zip_files[@]}" -ne 1 ]; then
+            echo "::error::Expected exactly 1 .deb, 1 .AppImage, 1 .msi, and 1 -Portable.zip artifact"
+            ls -la
+            exit 1
+          fi
+
+          for f in "${deb_files[0]}" "${appimage_files[0]}" "${msi_files[0]}" "${zip_files[0]}"; do
+            if [ ! -s "${f}" ]; then
+              echo "::error::Release artifact is empty: ${f}"
+              exit 1
+            fi
+          done
+
+          LC_ALL=C sha256sum \
+            "${deb_files[0]}" \
+            "${appimage_files[0]}" \
+            "${msi_files[0]}" \
+            "${zip_files[0]}" > SHA256SUMS.txt
+
+          cat SHA256SUMS.txt
+          sha256sum -c SHA256SUMS.txt
+
+      - name: Upload release checksums artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: cc-switch-pure-checksums
+          path: release-assets/SHA256SUMS.txt
+          if-no-files-found: error
+
+      - name: Publish GitHub Release
+        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          TAG="${GITHUB_REF_NAME}"
+          shopt -s nullglob
+          assets=(release-assets/*)
+
+          if gh release view "${TAG}" --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
+            gh release upload "${TAG}" "${assets[@]}" --repo "${GITHUB_REPOSITORY}" --clobber
+          elif [[ "${TAG}" == *-* ]]; then
+            gh release create "${TAG}" \
+              "${assets[@]}" \
+              --repo "${GITHUB_REPOSITORY}" \
+              --title "CC Switch Pure ${TAG}" \
+              --generate-notes \
+              --prerelease
+          else
+            gh release create "${TAG}" \
+              "${assets[@]}" \
+              --repo "${GITHUB_REPOSITORY}" \
+              --title "CC Switch Pure ${TAG}" \
+              --generate-notes
+          fi
