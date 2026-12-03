@@ -14,7 +14,14 @@ describe("orderAppIds", () => {
   });
 
   it("appends missing apps relative to their default order", () => {
-    expect(orderAppIds(["codex"])).toEqual(["claude", "codex"]);
-    expect(orderAppIds(["claude"])).toEqual(["claude", "codex"]);
+    expect(orderAppIds(["codex"])).toEqual(APP_IDS);
+    expect(orderAppIds(["claude"])).toEqual(APP_IDS);
+    expect(orderAppIds(["zcode", "claude"])).toEqual([
+      "zcode",
+      "claude",
+      "codex",
+      "pi",
+      "dsh",
+    ]);
   });
 });

@@ -257,6 +257,19 @@ export const handlers = [
     }),
   ),
 
+  http.post(`${TAURI_ENDPOINT}/get_global_proxy_config`, () =>
+    success({
+      proxyEnabled: false,
+      listenAddress: "127.0.0.1",
+      listenPort: 15721,
+      enableLogging: true,
+    }),
+  ),
+
+  http.post(`${TAURI_ENDPOINT}/update_global_proxy_config`, () =>
+    success(null),
+  ),
+
   http.post(`${TAURI_ENDPOINT}/get_proxy_stack`, () =>
     success({ active: false, members: [] }),
   ),
