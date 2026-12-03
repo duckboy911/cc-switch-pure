@@ -130,31 +130,22 @@ pub fn detect_claude_config_drift(
             });
         }
         Err(_) => {
-            return Some(ConfigDrift {
-                kind: ConfigDriftKind::LiveConfigUnreadable,
-                summary: "检测到实时配置文件无法读取，无法与当前生效的 Provider 对齐".to_string(),
-                changed_fields: Vec::new(),
-            });
+            let msg = "检测到实时配置文件无法读取，无法对齐当前 Provider";
+            return Some(unreadable_claude_drift(msg));
         }
     };
 
     let Ok(Some(root)) = parse_json_object_optional(path, Some(&bytes)) else {
-        return Some(ConfigDrift {
-            kind: ConfigDriftKind::LiveConfigUnreadable,
-            summary: "检测到实时配置文件语法错误或结构无效，无法与当前生效的 Provider 对齐".to_string(),
-            changed_fields: Vec::new(),
-        });
+        let msg = "检测到实时配置语法错误或结构无效，无法对齐当前 Provider";
+        return Some(unreadable_claude_drift(msg));
     };
 
     let env = match root.get("env") {
         None => None,
         Some(Value::Object(map)) => Some(map),
         Some(_) => {
-            return Some(ConfigDrift {
-                kind: ConfigDriftKind::LiveConfigUnreadable,
-                summary: "检测到实时配置文件中的 env 字段结构无效，无法与当前生效的 Provider 对齐".to_string(),
-                changed_fields: Vec::new(),
-            });
+            let msg = "检测到实时配置 env 字段结构无效，无法对齐当前 Provider";
+            return Some(unreadable_claude_drift(msg));
         }
     };
 
@@ -182,6 +173,14 @@ pub fn detect_claude_config_drift(
             summary: "检测到实时配置已被外部修改，与当前生效的 Provider 不一致".to_string(),
             changed_fields,
         })
+    }
+}
+
+fn unreadable_claude_drift(summary: &str) -> ConfigDrift {
+    ConfigDrift {
+        kind: ConfigDriftKind::LiveConfigUnreadable,
+        summary: summary.to_string(),
+        changed_fields: Vec::new(),
     }
 }
 

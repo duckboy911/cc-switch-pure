@@ -300,7 +300,7 @@ pub fn detect_codex_config_drift(
         Ok(Some(bytes)) => match parse_toml_document(config_path, Some(&bytes)) {
             Ok((doc, _)) => doc,
             Err(_) => {
-                let msg = "检测到 Codex config.toml 语法错误，无法与当前生效的 Provider 对齐";
+                let msg = "检测到 config.toml 语法错误，无法对齐当前 Provider";
                 return Some(unreadable_codex_drift(msg));
             }
         },
@@ -308,16 +308,17 @@ pub fn detect_codex_config_drift(
             let is_relay = matches!(settings, CodexProviderSettings::ThirdPartyRelay { .. });
             let needs_config = is_relay || expected_model.is_some() || expected_effort.is_some();
             if needs_config {
+                let summary = "检测到 Codex config.toml 缺失，与当前 Provider 不一致";
                 return Some(ConfigDrift {
                     kind: ConfigDriftKind::LiveConfigMissing,
-                    summary: "检测到 Codex config.toml 文件缺失，与当前生效的 Provider 不一致".to_string(),
+                    summary: summary.to_string(),
                     changed_fields: vec!["config.toml".to_string()],
                 });
             }
             DocumentMut::new()
         }
         Err(_) => {
-            let msg = "检测到 Codex config.toml 无法读取，无法与当前生效的 Provider 对齐";
+            let msg = "检测到 config.toml 无法读取，无法对齐当前 Provider";
             return Some(unreadable_codex_drift(msg));
         }
     };
@@ -340,7 +341,7 @@ pub fn detect_codex_config_drift(
     }
 
     let Ok(providers_table) = get_model_providers_table(&doc) else {
-        let msg = "检测到 Codex config.toml 中的 model_providers 结构无效，无法与当前生效的 Provider 对齐";
+        let msg = "检测到 config.toml 中 model_providers 无效，无法对齐当前 Provider";
         return Some(unreadable_codex_drift(msg));
     };
 
@@ -407,7 +408,7 @@ fn collect_codex_relay_drift(
         Some(table) => match table.get_subtable(CODEX_PROVIDER_CUSTOM) {
             Ok(sub) => sub,
             Err(()) => {
-                let msg = "检测到 config.toml 的 model_providers.custom 结构无效，无法与当前生效的 Provider 对齐";
+                let msg = "检测到 model_providers.custom 结构无效，无法对齐当前 Provider";
                 return Some(unreadable_codex_drift(msg));
             }
         },
@@ -465,21 +466,22 @@ fn collect_codex_official_drift(
     let auth_bytes = match auth_result {
         Ok(Some(bytes)) => bytes,
         Ok(None) => {
+            let summary = "检测到 Codex auth.json 缺失，与当前 Provider 不一致";
             return Some(ConfigDrift {
                 kind: ConfigDriftKind::LiveConfigMissing,
-                summary: "检测到 Codex auth.json 文件缺失，与当前生效的 Provider 不一致".to_string(),
+                summary: summary.to_string(),
                 changed_fields: vec!["auth.json".to_string()],
             });
         }
         Err(_) => {
-            let msg = "检测到 Codex auth.json 无法读取，无法与当前生效的 Provider 对齐";
+            let msg = "检测到 Codex auth.json 无法读取，无法对齐当前 Provider";
             return Some(unreadable_codex_drift(msg));
         }
     };
 
     let parsed_auth = parse_json_object_optional(auth_path, Some(&auth_bytes));
     let Ok(Some(auth_map)) = parsed_auth else {
-        let msg = "检测到 Codex auth.json 语法错误或结构无效，无法与当前生效的 Provider 对齐";
+        let msg = "检测到 Codex auth.json 语法或结构无效，无法对齐当前 Provider";
         return Some(unreadable_codex_drift(msg));
     };
     let actual_key = auth_map
