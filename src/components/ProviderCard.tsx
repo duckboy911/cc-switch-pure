@@ -1,7 +1,12 @@
 import { CheckCircle2, Copy, Cpu, Globe, KeyRound, Pencil, Trash2 } from "lucide-react";
 
 import { maskApiKey } from "@/lib/masking";
-import type { ClaudeAuthField, ClaudeModelConfig, Provider } from "@/types/provider";
+import type {
+  ClaudeAuthField,
+  ClaudeModelConfig,
+  CodexProviderSettings,
+  Provider,
+} from "@/types/provider";
 
 interface ProviderCardProps {
   provider: Provider;
@@ -14,11 +19,21 @@ interface ProviderCardProps {
   onDeleteRequest: (provider: Provider) => void;
 }
 
+interface CardPresentation {
+  isOfficial: boolean;
+  endpointText: string;
+  apiKey: string;
+  credentialBadges: string[];
+  modelEntries: Array<{ label: string; value: string }>;
+}
+
 function authFieldLabel(field: ClaudeAuthField): string {
   return field === "anthropic_auth_token" ? "ANTHROPIC_AUTH_TOKEN" : "ANTHROPIC_API_KEY";
 }
 
-function collectModelEntries(models: ClaudeModelConfig): Array<{ label: string; value: string }> {
+function collectClaudeModelEntries(
+  models: ClaudeModelConfig,
+): Array<{ label: string; value: string }> {
   const entries: Array<{ label: string; value: string }> = [];
   if (models.model) {
     entries.push({ label: "主模型", value: models.model });
@@ -38,6 +53,54 @@ function collectModelEntries(models: ClaudeModelConfig): Array<{ label: string; 
   return entries;
 }
 
+function collectCodexModelEntries(
+  settings: CodexProviderSettings,
+): Array<{ label: string; value: string }> {
+  const entries: Array<{ label: string; value: string }> = [];
+  if (settings.model) {
+    entries.push({ label: "模型", value: settings.model });
+  }
+  if (settings.model_reasoning_effort) {
+    entries.push({ label: "推理强度", value: settings.model_reasoning_effort });
+  }
+  return entries;
+}
+
+function describeProvider(provider: Provider): CardPresentation {
+  if (provider.spec.target_agent === "claude_code") {
+    const settings = provider.spec.settings;
+    const isOfficial = settings.mode === "official_api_key";
+    return {
+      isOfficial,
+      endpointText: isOfficial ? "Anthropic 官方接口（默认）" : settings.base_url,
+      apiKey: settings.api_key,
+      credentialBadges: [
+        isOfficial ? "ANTHROPIC_API_KEY" : authFieldLabel(settings.auth_field),
+      ],
+      modelEntries: collectClaudeModelEntries(settings.models),
+    };
+  }
+
+  const settings = provider.spec.settings;
+  if (settings.mode === "official_api_key") {
+    return {
+      isOfficial: true,
+      endpointText: "OpenAI 官方接口（内置 openai）",
+      apiKey: settings.api_key,
+      credentialBadges: ["OPENAI_API_KEY (auth.json)"],
+      modelEntries: collectCodexModelEntries(settings),
+    };
+  }
+
+  return {
+    isOfficial: false,
+    endpointText: settings.base_url,
+    apiKey: settings.api_key,
+    credentialBadges: ["experimental_bearer_token", `wire_api: ${settings.wire_api}`],
+    modelEntries: collectCodexModelEntries(settings),
+  };
+}
+
 export function ProviderCard({
   provider,
   isActive,
@@ -48,18 +111,7 @@ export function ProviderCard({
   onDuplicate,
   onDeleteRequest,
 }: ProviderCardProps) {
-  const settings = provider.spec.settings;
-  const isOfficial = settings.mode === "official_api_key";
-  const modelEntries = collectModelEntries(settings.models);
-
-  const endpointText =
-    settings.mode === "official_api_key"
-      ? "Anthropic 官方接口（默认）"
-      : settings.base_url;
-  const credentialField =
-    settings.mode === "official_api_key"
-      ? "ANTHROPIC_API_KEY"
-      : authFieldLabel(settings.auth_field);
+  const presentation = describeProvider(provider);
 
   return (
     <article
@@ -76,7 +128,7 @@ export function ProviderCard({
             <h3 className="truncate text-base font-semibold text-slate-900 dark:text-slate-100">
               {provider.name}
             </h3>
-            {isOfficial ? (
+            {presentation.isOfficial ? (
               <span className="rounded-full bg-amber-100 px-2 py-0.5 text-xs font-medium text-amber-800 dark:bg-amber-950 dark:text-amber-300">
                 官方 API Key
               </span>
@@ -96,25 +148,30 @@ export function ProviderCard({
           <div className="space-y-1.5 text-sm text-slate-600 dark:text-slate-400">
             <div className="flex items-center gap-2">
               <Globe className="h-4 w-4 shrink-0 text-slate-400" aria-hidden="true" />
-              <span className={isOfficial ? "text-xs" : "truncate font-mono text-xs"}>
-                {endpointText}
+              <span className={presentation.isOfficial ? "text-xs" : "truncate font-mono text-xs"}>
+                {presentation.endpointText}
               </span>
             </div>
 
-            <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
+            <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1">
               <span className="inline-flex items-center gap-1.5">
                 <KeyRound className="h-4 w-4 shrink-0 text-slate-400" aria-hidden="true" />
-                <span className="font-mono text-xs">{maskApiKey(settings.api_key)}</span>
+                <span className="font-mono text-xs">{maskApiKey(presentation.apiKey)}</span>
               </span>
-              <span className="rounded bg-slate-100 px-1.5 py-0.5 font-mono text-[11px] text-slate-600 dark:bg-slate-800 dark:text-slate-300">
-                {credentialField}
-              </span>
+              {presentation.credentialBadges.map((badge) => (
+                <span
+                  key={badge}
+                  className="rounded bg-slate-100 px-1.5 py-0.5 font-mono text-[11px] text-slate-600 dark:bg-slate-800 dark:text-slate-300"
+                >
+                  {badge}
+                </span>
+              ))}
             </div>
 
-            {modelEntries.length > 0 && (
+            {presentation.modelEntries.length > 0 && (
               <div className="flex flex-wrap items-center gap-1.5 pt-1">
                 <Cpu className="h-4 w-4 shrink-0 text-slate-400" aria-hidden="true" />
-                {modelEntries.map((entry) => (
+                {presentation.modelEntries.map((entry) => (
                   <span
                     key={entry.label}
                     className="rounded bg-slate-100 px-2 py-0.5 text-xs text-slate-700 dark:bg-slate-800 dark:text-slate-300"

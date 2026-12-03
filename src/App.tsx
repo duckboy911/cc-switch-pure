@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useEffect, useState } from "react";
 import { AlertCircle, ArrowLeftRight, FolderOpen, Plus, X } from "lucide-react";
 
 import { DeleteProviderDialog } from "@/components/DeleteProviderDialog";
@@ -21,11 +21,16 @@ import type {
   UpdateProviderInput,
 } from "@/types/provider";
 
-const ACTIVE_AGENT: TargetAgent = "claude_code";
+const TARGET_AGENT_TABS: ReadonlyArray<{ id: TargetAgent; label: string }> = [
+  { id: "claude_code", label: "Claude Code" },
+  { id: "codex", label: "Codex" },
+];
+
 const ACTIVE_DELETE_GUARD_MESSAGE =
   "无法删除当前生效的 Provider，请先切换至其他 Provider 后再删除";
 
 export default function App() {
+  const [activeAgent, setActiveAgent] = useState<TargetAgent>("claude_code");
   const [snapshot, setSnapshot] = useState<TargetAgentSnapshot | null>(null);
   const [loading, setLoading] = useState(true);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
@@ -42,22 +47,48 @@ export default function App() {
   const [isDeleting, setIsDeleting] = useState(false);
   const [deleteError, setDeleteError] = useState<string | null>(null);
 
-  const loadSnapshot = useCallback(async () => {
+  useEffect(() => {
+    let cancelled = false;
     setLoading(true);
     setErrorMessage(null);
-    try {
-      const next = await getTargetAgentSnapshot(ACTIVE_AGENT);
-      setSnapshot(next);
-    } catch (err) {
-      setErrorMessage(formatInvokeError(err));
-    } finally {
-      setLoading(false);
-    }
-  }, []);
+    setNoticeMessage(null);
 
-  useEffect(() => {
-    void loadSnapshot();
-  }, [loadSnapshot]);
+    getTargetAgentSnapshot(activeAgent)
+      .then((next) => {
+        if (!cancelled) {
+          setSnapshot(next);
+        }
+      })
+      .catch((err) => {
+        if (!cancelled) {
+          setErrorMessage(formatInvokeError(err));
+          setSnapshot(null);
+        }
+      })
+      .finally(() => {
+        if (!cancelled) {
+          setLoading(false);
+        }
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [activeAgent]);
+
+  const handleSelectAgent = (nextAgent: TargetAgent) => {
+    if (nextAgent === activeAgent) {
+      return;
+    }
+    setIsFormModalOpen(false);
+    setEditingProvider(null);
+    setModalError(null);
+    setDeletingProvider(null);
+    setDeleteError(null);
+    setSwitchingId(null);
+    setDuplicatingId(null);
+    setActiveAgent(nextAgent);
+  };
 
   const handleOpenAddModal = () => {
     setEditingProvider(null);
@@ -82,7 +113,9 @@ export default function App() {
     setModalError(null);
     try {
       const updated = await addProvider(input);
-      setSnapshot(updated);
+      if (updated.target_agent === activeAgent) {
+        setSnapshot(updated);
+      }
       setIsFormModalOpen(false);
       setEditingProvider(null);
       setErrorMessage(null);
@@ -101,7 +134,9 @@ export default function App() {
     setModalError(null);
     try {
       const updated = await updateProvider(input);
-      setSnapshot(updated);
+      if (updated.target_agent === activeAgent) {
+        setSnapshot(updated);
+      }
       setIsFormModalOpen(false);
       setEditingProvider(null);
       setErrorMessage(null);
@@ -119,14 +154,17 @@ export default function App() {
   };
 
   const handleDuplicateProvider = async (provider: Provider) => {
+    const targetAgent = provider.spec.target_agent;
     const previousIds = new Set(snapshot?.providers.map((item) => item.id) ?? []);
     setDuplicatingId(provider.id);
     setErrorMessage(null);
     setNoticeMessage(null);
     try {
-      const updated = await duplicateProvider(ACTIVE_AGENT, provider.id);
+      const updated = await duplicateProvider(targetAgent, provider.id);
       const created = updated.providers.find((item) => !previousIds.has(item.id));
-      setSnapshot(updated);
+      if (updated.target_agent === activeAgent) {
+        setSnapshot(updated);
+      }
       setNoticeMessage(`已复制 Provider「${created?.name ?? provider.name}」`);
     } catch (err) {
       setErrorMessage(formatInvokeError(err));
@@ -146,11 +184,14 @@ export default function App() {
   };
 
   const handleConfirmDeleteProvider = async (provider: Provider) => {
+    const targetAgent = provider.spec.target_agent;
     setIsDeleting(true);
     setDeleteError(null);
     try {
-      const updated = await deleteProvider(ACTIVE_AGENT, provider.id);
-      setSnapshot(updated);
+      const updated = await deleteProvider(targetAgent, provider.id);
+      if (updated.target_agent === activeAgent) {
+        setSnapshot(updated);
+      }
       setDeletingProvider(null);
       setErrorMessage(null);
       setNoticeMessage(`已删除 Provider「${provider.name}」`);
@@ -162,12 +203,15 @@ export default function App() {
   };
 
   const handleSwitchProvider = async (provider: Provider) => {
+    const targetAgent = provider.spec.target_agent;
     setSwitchingId(provider.id);
     setErrorMessage(null);
     setNoticeMessage(null);
     try {
-      const updated = await switchProvider(ACTIVE_AGENT, provider.id);
-      setSnapshot(updated);
+      const updated = await switchProvider(targetAgent, provider.id);
+      if (updated.target_agent === activeAgent) {
+        setSnapshot(updated);
+      }
       setNoticeMessage(`已切换至「${provider.name}」`);
     } catch (err) {
       setErrorMessage(formatInvokeError(err));
@@ -178,6 +222,11 @@ export default function App() {
 
   const isEditingActive =
     editingProvider !== null && snapshot?.active_provider_id === editingProvider.id;
+  const activeAgentLabel = activeAgent === "claude_code" ? "Claude Code" : "Codex";
+  const emptyDescription =
+    activeAgent === "claude_code"
+      ? "添加一个第三方中转或官方 API Key Provider，即可一键安全切换连接配置，不影响 hooks、MCP 和插件设置。"
+      : "添加一个第三方中转或官方 API Key Provider，即可一键安全切换 config.toml 与 auth.json 中的受管字段，保留注释与其余配置。";
 
   return (
     <div className="min-h-screen bg-slate-50 text-slate-900 dark:bg-slate-950 dark:text-slate-100">
@@ -198,16 +247,27 @@ export default function App() {
           <nav
             role="tablist"
             aria-label="目标代理切换"
-            className="flex items-center rounded-lg bg-slate-100 p-1 dark:bg-slate-800"
+            className="flex items-center gap-1 rounded-lg bg-slate-100 p-1 dark:bg-slate-800"
           >
-            <button
-              type="button"
-              role="tab"
-              aria-selected={true}
-              className="rounded-md bg-white px-3.5 py-1.5 text-sm font-medium text-slate-900 shadow-sm dark:bg-slate-950 dark:text-slate-100"
-            >
-              Claude Code
-            </button>
+            {TARGET_AGENT_TABS.map((tab) => {
+              const selected = activeAgent === tab.id;
+              return (
+                <button
+                  key={tab.id}
+                  type="button"
+                  role="tab"
+                  aria-selected={selected}
+                  onClick={() => handleSelectAgent(tab.id)}
+                  className={`rounded-md px-3.5 py-1.5 text-sm font-medium transition ${
+                    selected
+                      ? "bg-white text-slate-900 shadow-sm dark:bg-slate-950 dark:text-slate-100"
+                      : "text-slate-600 hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-100"
+                  }`}
+                >
+                  {tab.label}
+                </button>
+              );
+            })}
           </nav>
 
           <button
@@ -276,11 +336,10 @@ export default function App() {
         ) : snapshot && snapshot.providers.length === 0 ? (
           <section className="rounded-2xl border border-dashed border-slate-300 bg-white px-6 py-12 text-center dark:border-slate-700 dark:bg-slate-900">
             <h2 className="text-base font-semibold text-slate-900 dark:text-slate-100">
-              尚未添加 Claude Code Provider
+              尚未添加 {activeAgentLabel} Provider
             </h2>
             <p className="mx-auto mt-2 max-w-md text-sm text-slate-500 dark:text-slate-400">
-              添加一个第三方中转或官方 API Key Provider，即可一键安全切换连接配置，不影响
-              hooks、MCP 和插件设置。
+              {emptyDescription}
             </p>
             <button
               type="button"
@@ -312,6 +371,7 @@ export default function App() {
 
       <ProviderFormModal
         isOpen={isFormModalOpen}
+        targetAgent={activeAgent}
         editingProvider={editingProvider}
         isEditingActive={isEditingActive}
         isSubmitting={isSubmitting}

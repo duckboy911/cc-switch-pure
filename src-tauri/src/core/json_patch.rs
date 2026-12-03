@@ -92,7 +92,7 @@ pub fn remove_key(map: &mut Map<String, Value>, key: &str) {
     map.shift_remove(key);
 }
 
-fn decode_utf8<'a>(path: &Path, bytes: &'a [u8]) -> Result<&'a str, CoreError> {
+pub(crate) fn decode_utf8<'a>(path: &Path, bytes: &'a [u8]) -> Result<&'a str, CoreError> {
     std::str::from_utf8(bytes).map_err(|err| {
         let valid_prefix = std::str::from_utf8(&bytes[..err.valid_up_to()]).unwrap_or("");
         let line = valid_prefix.bytes().filter(|&b| b == b'\n').count() + 1;

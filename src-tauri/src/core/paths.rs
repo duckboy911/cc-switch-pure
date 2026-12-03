@@ -63,6 +63,10 @@ impl EnvironmentPaths {
         self.codex_config_dir.join("config.toml")
     }
 
+    pub fn codex_auth_config_path(&self) -> PathBuf {
+        self.codex_config_dir.join("auth.json")
+    }
+
     pub fn live_config_path(&self, target_agent: TargetAgent) -> PathBuf {
         match target_agent {
             TargetAgent::ClaudeCode => self.claude_live_config_path(),

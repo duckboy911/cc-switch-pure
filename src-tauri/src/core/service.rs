@@ -1,14 +1,20 @@
+use std::fs;
+use std::path::Path;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use uuid::Uuid;
 
 use super::claude::{patch_claude_live_config, validate_and_normalize_claude_settings};
+use super::codex::{
+    patch_codex_auth_config, patch_codex_live_config, validate_and_normalize_codex_settings,
+};
 use super::domain::{
-    CreateProviderInput, Provider, ProviderSpec, TargetAgent, TargetAgentSnapshot,
-    UpdateProviderInput,
+    CodexProviderSettings, CreateProviderInput, Provider, ProviderSpec, TargetAgent,
+    TargetAgentSnapshot, UpdateProviderInput,
 };
 use super::error::CoreError;
-use super::live_engine::safe_write_live_config;
+use super::fs_atomic::{atomic_write_private, resolve_symlink_target};
+use super::live_engine::{read_live_config, safe_write_live_config, WriteOutcome};
 use super::paths::EnvironmentPaths;
 use super::store::{self, ProviderStoreData};
 
@@ -231,10 +237,83 @@ impl SwitchService {
                 })?;
                 Ok(())
             }
-            (TargetAgent::Codex, _) => Err(CoreError::UnsupportedTargetAgent(
-                target_agent.as_label().to_string(),
-            )),
+            (TargetAgent::Codex, ProviderSpec::Codex(settings)) => {
+                self.apply_codex_live_config(&provider.name, settings)
+            }
+            _ => {
+                let msg = "Provider 配置与目标代理不匹配".to_string();
+                Err(CoreError::Validation(msg))
+            }
         }
+    }
+
+    fn apply_codex_live_config(
+        &self,
+        provider_name: &str,
+        settings: &CodexProviderSettings,
+    ) -> Result<(), CoreError> {
+        match settings {
+            CodexProviderSettings::ThirdPartyRelay { .. } => {
+                let config_path = self.paths.codex_live_config_path();
+                let auth_path = self.paths.codex_auth_config_path();
+                let backup_dir = self.paths.first_write_backup_dir();
+                let auth_bytes = read_live_config(&auth_path).ok().flatten();
+                safe_write_live_config(&config_path, &backup_dir, true, |current| {
+                    patch_codex_live_config(
+                        &config_path,
+                        current,
+                        provider_name,
+                        settings,
+                        auth_bytes.as_deref(),
+                    )
+                })?;
+                Ok(())
+            }
+            CodexProviderSettings::OfficialApiKey { api_key, .. } => {
+                self.apply_codex_official_api_key(provider_name, settings, api_key)
+            }
+        }
+    }
+
+    fn apply_codex_official_api_key(
+        &self,
+        provider_name: &str,
+        settings: &CodexProviderSettings,
+        api_key: &str,
+    ) -> Result<(), CoreError> {
+        let config_path = self.paths.codex_live_config_path();
+        let auth_path = self.paths.codex_auth_config_path();
+        let backup_dir = self.paths.first_write_backup_dir();
+
+        // Preflight both files in memory before writing either so malformed TOML or
+        // malformed auth.json aborts cleanly without modifying the other file.
+        let preflight_toml = read_live_config(&config_path)?;
+        let _ = patch_codex_live_config(
+            &config_path,
+            preflight_toml.as_deref(),
+            provider_name,
+            settings,
+            None,
+        )?;
+
+        let preflight_auth = read_live_config(&auth_path)?;
+        let _ = patch_codex_auth_config(&auth_path, preflight_auth.as_deref(), api_key)?;
+
+        let toml_outcome = safe_write_live_config(&config_path, &backup_dir, true, |current| {
+            patch_codex_live_config(&config_path, current, provider_name, settings, None)
+        })?;
+
+        let auth_result = safe_write_live_config(&auth_path, &backup_dir, true, |current| {
+            patch_codex_auth_config(&auth_path, current, api_key)
+        });
+        if let Err(err) = auth_result {
+            if toml_outcome == WriteOutcome::Written {
+                restore_live_config_best_effort(&config_path, preflight_toml.as_deref());
+            }
+            return Err(err);
+        }
+
+        Ok(())
     }
 
     fn build_snapshot(
@@ -284,6 +363,23 @@ fn validate_and_normalize_spec(spec: &ProviderSpec) -> Result<ProviderSpec, Core
         ProviderSpec::ClaudeCode(settings) => {
             let normalized = validate_and_normalize_claude_settings(settings)?;
             Ok(ProviderSpec::ClaudeCode(normalized))
+        }
+        ProviderSpec::Codex(settings) => {
+            let normalized = validate_and_normalize_codex_settings(settings)?;
+            Ok(ProviderSpec::Codex(normalized))
+        }
+    }
+}
+
+fn restore_live_config_best_effort(path: &Path, original: Option<&[u8]>) {
+    match original {
+        Some(bytes) => {
+            let _ = atomic_write_private(path, bytes);
+        }
+        None => {
+            if let Ok(resolved) = resolve_symlink_target(path) {
+                let _ = fs::remove_file(resolved);
+            }
         }
     }
 }

@@ -653,3 +653,408 @@ describe("CC Switch Pure — Provider 生命周期与 Claude Code 官方 API Key
     ).toBeInTheDocument();
   });
 });
+
+function makeCodexRelayProvider(
+  overrides: Partial<{
+    id: string;
+    name: string;
+    base_url: string;
+    api_key: string;
+    wire_api: string;
+    model: string;
+    model_reasoning_effort: string;
+  }> = {},
+): Provider {
+  return {
+    id: overrides.id ?? "codex-relay-1",
+    name: overrides.name ?? "主力 Codex 中转",
+    spec: {
+      target_agent: "codex",
+      settings: {
+        mode: "third_party_relay",
+        base_url: overrides.base_url ?? "https://codex-relay.example.com/v1",
+        api_key: overrides.api_key ?? "sk-codex-secret-relay-8899",
+        wire_api: overrides.wire_api ?? "responses",
+        model: overrides.model,
+        model_reasoning_effort: overrides.model_reasoning_effort,
+      },
+    },
+  };
+}
+
+function makeCodexOfficialProvider(
+  overrides: Partial<{
+    id: string;
+    name: string;
+    api_key: string;
+    model: string;
+    model_reasoning_effort: string;
+  }> = {},
+): Provider {
+  return {
+    id: overrides.id ?? "codex-off-1",
+    name: overrides.name ?? "OpenAI 官方",
+    spec: {
+      target_agent: "codex",
+      settings: {
+        mode: "official_api_key",
+        api_key: overrides.api_key ?? "sk-openai-official-3344",
+        model: overrides.model,
+        model_reasoning_effort: overrides.model_reasoning_effort,
+      },
+    },
+  };
+}
+
+function makeCodexSnapshot(
+  providers: Provider[],
+  activeProviderId: string | null = null,
+): TargetAgentSnapshot {
+  return {
+    target_agent: "codex",
+    live_config_path: "/home/dev/.codex/config.toml",
+    active_provider_id: activeProviderId,
+    providers,
+  };
+}
+
+describe("CC Switch Pure — Codex 目标代理与标签页隔离", () => {
+  beforeEach(() => {
+    mockedInvoke.mockReset();
+  });
+
+  it("switches between Claude Code and Codex tabs with completely separate Provider lists and Active Providers", async () => {
+    const user = userEvent.setup();
+    const claudeProvider = makeRelayProvider({
+      id: "claude-1",
+      name: "Claude 主力中转",
+    });
+    const codexProvider = makeCodexRelayProvider({
+      id: "codex-1",
+      name: "Codex 专属中转",
+      model: "gpt-5.4",
+      model_reasoning_effort: "high",
+    });
+
+    mockedInvoke
+      .mockResolvedValueOnce(makeSnapshot([claudeProvider], "claude-1"))
+      .mockResolvedValueOnce(makeCodexSnapshot([codexProvider], "codex-1"))
+      .mockResolvedValueOnce(makeSnapshot([claudeProvider], "claude-1"));
+
+    render(<App />);
+    expect(await screen.findByText("Claude 主力中转")).toBeInTheDocument();
+
+    const claudeTab = screen.getByRole("tab", { name: "Claude Code" });
+    const codexTab = screen.getByRole("tab", { name: "Codex" });
+    expect(claudeTab).toHaveAttribute("aria-selected", "true");
+    expect(codexTab).toHaveAttribute("aria-selected", "false");
+
+    await user.click(codexTab);
+
+    expect(await screen.findByText("Codex 专属中转")).toBeInTheDocument();
+    expect(codexTab).toHaveAttribute("aria-selected", "true");
+    expect(claudeTab).toHaveAttribute("aria-selected", "false");
+    expect(screen.getByText(/\/home\/dev\/\.codex\/config\.toml/)).toBeInTheDocument();
+    expect(screen.queryByText("Claude 主力中转")).not.toBeInTheDocument();
+    expect(screen.getByText("sk-c••••8899")).toBeInTheDocument();
+    expect(screen.queryByText(/sk-codex-secret-relay-8899/)).not.toBeInTheDocument();
+    expect(screen.getByText("experimental_bearer_token")).toBeInTheDocument();
+    expect(screen.getByText("wire_api: responses")).toBeInTheDocument();
+    expect(mockedInvoke).toHaveBeenNthCalledWith(2, "get_target_agent_snapshot", {
+      targetAgent: "codex",
+    });
+
+    // Switch back to Claude Code tab and confirm independent snapshot reload.
+    await user.click(claudeTab);
+    expect(await screen.findByText("Claude 主力中转")).toBeInTheDocument();
+    expect(screen.queryByText("Codex 专属中转")).not.toBeInTheDocument();
+    expect(mockedInvoke).toHaveBeenNthCalledWith(3, "get_target_agent_snapshot", {
+      targetAgent: "claude_code",
+    });
+  });
+
+  it("validates and adds Codex Third-Party Relay and Official API Key Providers with distinct form fields", async () => {
+    const user = userEvent.setup();
+    const createdRelay = makeCodexRelayProvider({
+      id: "codex-new-relay",
+      name: "高速 Codex 中转",
+      base_url: "https://fast-codex.example.com/v1",
+      api_key: "sk-codex-fast-7788",
+      wire_api: "responses",
+      model: "gpt-5.4",
+      model_reasoning_effort: "high",
+    });
+    const createdOfficial = makeCodexOfficialProvider({
+      id: "codex-new-off",
+      name: "OpenAI 官方",
+      api_key: "sk-openai-official-3344",
+      model: "o3",
+      model_reasoning_effort: "medium",
+    });
+
+    mockedInvoke
+      .mockResolvedValueOnce(makeSnapshot([], null))
+      .mockResolvedValueOnce(makeCodexSnapshot([], null))
+      .mockResolvedValueOnce(makeCodexSnapshot([createdRelay], null))
+      .mockResolvedValueOnce(makeCodexSnapshot([createdRelay, createdOfficial], null));
+
+    render(<App />);
+    await screen.findByText("尚未添加 Claude Code Provider");
+
+    await user.click(screen.getByRole("tab", { name: "Codex" }));
+    expect(await screen.findByText("尚未添加 Codex Provider")).toBeInTheDocument();
+
+    // Step 1: Add Codex Third-Party Relay Provider.
+    await user.click(screen.getByRole("button", { name: "添加第一个 Provider" }));
+    const relayDialog = screen.getByRole("dialog", { name: "添加 Codex Provider" });
+
+    expect(within(relayDialog).getByRole("radio", { name: "第三方中转" })).toHaveAttribute(
+      "aria-checked",
+      "true",
+    );
+    expect(within(relayDialog).getByLabelText("协议类型 (wire_api)")).toHaveValue("responses");
+
+    const relayKeyInput = within(relayDialog).getByLabelText("API 密钥");
+    expect(relayKeyInput).toHaveAttribute("type", "password");
+    await user.click(within(relayDialog).getByRole("button", { name: "显示 API 密钥" }));
+    expect(relayKeyInput).toHaveAttribute("type", "text");
+    await user.click(within(relayDialog).getByRole("button", { name: "隐藏 API 密钥" }));
+    expect(relayKeyInput).toHaveAttribute("type", "password");
+
+    // Empty submit fails client-side validation.
+    await user.click(within(relayDialog).getByRole("button", { name: "保存" }));
+    expect(within(relayDialog).getByText("请输入 Provider 名称")).toBeInTheDocument();
+    expect(within(relayDialog).getByText("请输入有效的 HTTP(S) 接口地址")).toBeInTheDocument();
+    expect(within(relayDialog).getByText("请输入 API 密钥")).toBeInTheDocument();
+    expect(mockedInvoke).toHaveBeenCalledTimes(2);
+
+    await user.type(within(relayDialog).getByLabelText("名称"), "  高速 Codex 中转  ");
+    await user.type(
+      within(relayDialog).getByLabelText("接口地址 (Base URL)"),
+      "https://fast-codex.example.com/v1",
+    );
+    await user.type(relayKeyInput, "sk-codex-fast-7788");
+    await user.type(within(relayDialog).getByLabelText("模型 (model)"), "gpt-5.4");
+    await user.selectOptions(
+      within(relayDialog).getByLabelText("推理强度 (model_reasoning_effort)"),
+      "high",
+    );
+    await user.click(within(relayDialog).getByRole("button", { name: "保存" }));
+
+    await waitFor(() => {
+      expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+    });
+
+    expect(mockedInvoke).toHaveBeenNthCalledWith(3, "add_provider", {
+      input: {
+        name: "高速 Codex 中转",
+        spec: {
+          target_agent: "codex",
+          settings: {
+            mode: "third_party_relay",
+            base_url: "https://fast-codex.example.com/v1",
+            api_key: "sk-codex-fast-7788",
+            wire_api: "responses",
+            model: "gpt-5.4",
+            model_reasoning_effort: "high",
+          },
+        },
+      },
+    });
+
+    // Step 2: Add Codex Official API Key Provider (hides Base URL and wire_api).
+    await user.click(screen.getByRole("button", { name: "添加 Provider" }));
+    const offDialog = screen.getByRole("dialog", { name: "添加 Codex Provider" });
+    await user.click(within(offDialog).getByRole("radio", { name: "官方 API Key" }));
+
+    expect(within(offDialog).queryByLabelText("接口地址 (Base URL)")).not.toBeInTheDocument();
+    expect(within(offDialog).queryByLabelText("协议类型 (wire_api)")).not.toBeInTheDocument();
+
+    await user.click(within(offDialog).getByRole("button", { name: "保存" }));
+    expect(within(offDialog).getByText("请输入 Provider 名称")).toBeInTheDocument();
+    expect(within(offDialog).getByText("请输入 API 密钥")).toBeInTheDocument();
+    expect(within(offDialog).queryByText("请输入有效的 HTTP(S) 接口地址")).not.toBeInTheDocument();
+
+    await user.type(within(offDialog).getByLabelText("名称"), "OpenAI 官方");
+    await user.type(within(offDialog).getByLabelText("API 密钥"), "sk-openai-official-3344");
+    await user.type(within(offDialog).getByLabelText("模型 (model)"), "o3");
+    await user.selectOptions(
+      within(offDialog).getByLabelText("推理强度 (model_reasoning_effort)"),
+      "medium",
+    );
+    await user.click(within(offDialog).getByRole("button", { name: "保存" }));
+
+    await waitFor(() => {
+      expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+    });
+
+    expect(mockedInvoke).toHaveBeenNthCalledWith(4, "add_provider", {
+      input: {
+        name: "OpenAI 官方",
+        spec: {
+          target_agent: "codex",
+          settings: {
+            mode: "official_api_key",
+            api_key: "sk-openai-official-3344",
+            model: "o3",
+            model_reasoning_effort: "medium",
+          },
+        },
+      },
+    });
+
+    const offCard = await screen.findByTestId("provider-card-codex-new-off");
+    expect(within(offCard).getByText("官方 API Key")).toBeInTheDocument();
+    expect(within(offCard).getByText("OpenAI 官方接口（内置 openai）")).toBeInTheDocument();
+    expect(within(offCard).getByText("OPENAI_API_KEY (auth.json)")).toBeInTheDocument();
+    expect(within(offCard).getByText("sk-o••••3344")).toBeInTheDocument();
+  });
+
+  it("supports Codex Switch, Active Edit re-apply, Duplicate, Delete with Active guard, and TOML error reporting", async () => {
+    const user = userEvent.setup();
+    const relayA = makeCodexRelayProvider({
+      id: "codex-a",
+      name: "中转 A",
+      base_url: "https://a.codex.example.com/v1",
+      api_key: "sk-codex-a-1111",
+      wire_api: "chat",
+      model: "gpt-5.4",
+    });
+    const officialB = makeCodexOfficialProvider({
+      id: "codex-b",
+      name: "官方 B",
+      api_key: "sk-openai-b-2222",
+      model: "o3",
+    });
+    const editedB = makeCodexOfficialProvider({
+      id: "codex-b",
+      name: "官方 B v2",
+      api_key: "sk-openai-b-2222",
+      model: "gpt-5.4",
+      model_reasoning_effort: "high",
+    });
+    const copyB = makeCodexOfficialProvider({
+      id: "codex-b-copy",
+      name: "官方 B v2 (副本)",
+      api_key: "sk-openai-b-2222",
+      model: "gpt-5.4",
+      model_reasoning_effort: "high",
+    });
+
+    mockedInvoke
+      .mockResolvedValueOnce(makeSnapshot([], null))
+      .mockResolvedValueOnce(makeCodexSnapshot([relayA, officialB], "codex-a"))
+      // 1st Switch attempt fails with malformed TOML error.
+      .mockRejectedValueOnce(
+        "实时配置文件语法错误（/home/dev/.codex/config.toml 第 3 行第 1 列），已中止写入以保护原文件",
+      )
+      // 2nd Switch attempt succeeds.
+      .mockResolvedValueOnce(makeCodexSnapshot([relayA, officialB], "codex-b"))
+      // Edit active Codex Provider succeeds.
+      .mockResolvedValueOnce(makeCodexSnapshot([relayA, editedB], "codex-b"))
+      // Duplicate succeeds.
+      .mockResolvedValueOnce(makeCodexSnapshot([relayA, editedB, copyB], "codex-b"))
+      // Delete inactive relayA succeeds.
+      .mockResolvedValueOnce(makeCodexSnapshot([editedB, copyB], "codex-b"));
+
+    render(<App />);
+    await screen.findByText("尚未添加 Claude Code Provider");
+
+    await user.click(screen.getByRole("tab", { name: "Codex" }));
+    await screen.findByText("中转 A");
+
+    // Failed Switch surfaces TOML syntax error without changing Active Provider.
+    const cardB = screen.getByTestId("provider-card-codex-b");
+    await user.click(within(cardB).getByRole("button", { name: "切换" }));
+    expect(
+      await screen.findByText(/实时配置文件语法错误.*config\.toml.*已中止写入以保护原文件/),
+    ).toBeInTheDocument();
+    expect(within(screen.getByTestId("provider-card-codex-a")).getByText("当前生效")).toBeInTheDocument();
+
+    // Retry Switch succeeds.
+    await user.click(within(cardB).getByRole("button", { name: "切换" }));
+    expect(mockedInvoke).toHaveBeenNthCalledWith(4, "switch_provider", {
+      targetAgent: "codex",
+      providerId: "codex-b",
+    });
+    await waitFor(() => {
+      expect(within(screen.getByTestId("provider-card-codex-b")).getByText("当前生效")).toBeInTheDocument();
+    });
+
+    // Active guard blocks deleting active codex-b.
+    const activeDeleteBtn = within(screen.getByTestId("provider-card-codex-b")).getByRole(
+      "button",
+      { name: "删除" },
+    );
+    expect(activeDeleteBtn).toHaveAttribute("aria-disabled", "true");
+    await user.click(activeDeleteBtn);
+    expect(
+      screen.getByText("无法删除当前生效的 Provider，请先切换至其他 Provider 后再删除"),
+    ).toBeInTheDocument();
+
+    // Edit Active Codex Provider immediately re-applies.
+    await user.click(
+      within(screen.getByTestId("provider-card-codex-b")).getByRole("button", { name: "编辑" }),
+    );
+    const editDialog = screen.getByRole("dialog", { name: "编辑 Codex Provider" });
+    expect(within(editDialog).getByText(/立即更新实时配置/)).toBeInTheDocument();
+    const nameInput = within(editDialog).getByLabelText("名称");
+    await user.clear(nameInput);
+    await user.type(nameInput, "官方 B v2");
+    const modelInput = within(editDialog).getByLabelText("模型 (model)");
+    await user.clear(modelInput);
+    await user.type(modelInput, "gpt-5.4");
+    await user.selectOptions(
+      within(editDialog).getByLabelText("推理强度 (model_reasoning_effort)"),
+      "high",
+    );
+    await user.click(within(editDialog).getByRole("button", { name: "保存" }));
+
+    await waitFor(() => {
+      expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+    });
+    expect(mockedInvoke).toHaveBeenNthCalledWith(5, "update_provider", {
+      input: {
+        id: "codex-b",
+        name: "官方 B v2",
+        spec: {
+          target_agent: "codex",
+          settings: {
+            mode: "official_api_key",
+            api_key: "sk-openai-b-2222",
+            model: "gpt-5.4",
+            model_reasoning_effort: "high",
+          },
+        },
+      },
+    });
+    expect(
+      screen.getByText("已更新当前生效 Provider「官方 B v2」并重新写入实时配置"),
+    ).toBeInTheDocument();
+
+    // Duplicate Active Codex Provider.
+    await user.click(
+      within(screen.getByTestId("provider-card-codex-b")).getByRole("button", { name: "复制" }),
+    );
+    expect(mockedInvoke).toHaveBeenNthCalledWith(6, "duplicate_provider", {
+      targetAgent: "codex",
+      providerId: "codex-b",
+    });
+    expect(await screen.findByText("官方 B v2 (副本)")).toBeInTheDocument();
+
+    // Delete inactive Codex Provider after confirmation.
+    await user.click(
+      within(screen.getByTestId("provider-card-codex-a")).getByRole("button", { name: "删除" }),
+    );
+    const confirmDialog = screen.getByRole("dialog", { name: "确认删除 Provider" });
+    await user.click(within(confirmDialog).getByRole("button", { name: "确认删除" }));
+    await waitFor(() => {
+      expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+    });
+    expect(mockedInvoke).toHaveBeenNthCalledWith(7, "delete_provider", {
+      targetAgent: "codex",
+      providerId: "codex-a",
+    });
+    expect(screen.queryByTestId("provider-card-codex-a")).not.toBeInTheDocument();
+  });
+});
