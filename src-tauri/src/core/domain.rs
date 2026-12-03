@@ -66,6 +66,11 @@ pub enum ClaudeProviderSettings {
         #[serde(default)]
         models: ClaudeModelConfig,
     },
+    OfficialApiKey {
+        api_key: String,
+        #[serde(default)]
+        models: ClaudeModelConfig,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -97,6 +102,13 @@ impl Provider {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CreateProviderInput {
+    pub name: String,
+    pub spec: ProviderSpec,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UpdateProviderInput {
+    pub id: String,
     pub name: String,
     pub spec: ProviderSpec,
 }

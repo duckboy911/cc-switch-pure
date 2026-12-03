@@ -1,4 +1,4 @@
-import { CheckCircle2, Cpu, Globe, KeyRound } from "lucide-react";
+import { CheckCircle2, Copy, Cpu, Globe, KeyRound, Pencil, Trash2 } from "lucide-react";
 
 import { maskApiKey } from "@/lib/masking";
 import type { ClaudeAuthField, ClaudeModelConfig, Provider } from "@/types/provider";
@@ -7,7 +7,11 @@ interface ProviderCardProps {
   provider: Provider;
   isActive: boolean;
   isSwitching: boolean;
+  isDuplicating: boolean;
   onSwitch: (provider: Provider) => void;
+  onEdit: (provider: Provider) => void;
+  onDuplicate: (provider: Provider) => void;
+  onDeleteRequest: (provider: Provider) => void;
 }
 
 function authFieldLabel(field: ClaudeAuthField): string {
@@ -38,10 +42,24 @@ export function ProviderCard({
   provider,
   isActive,
   isSwitching,
+  isDuplicating,
   onSwitch,
+  onEdit,
+  onDuplicate,
+  onDeleteRequest,
 }: ProviderCardProps) {
   const settings = provider.spec.settings;
+  const isOfficial = settings.mode === "official_api_key";
   const modelEntries = collectModelEntries(settings.models);
+
+  const endpointText =
+    settings.mode === "official_api_key"
+      ? "Anthropic 官方接口（默认）"
+      : settings.base_url;
+  const credentialField =
+    settings.mode === "official_api_key"
+      ? "ANTHROPIC_API_KEY"
+      : authFieldLabel(settings.auth_field);
 
   return (
     <article
@@ -58,9 +76,15 @@ export function ProviderCard({
             <h3 className="truncate text-base font-semibold text-slate-900 dark:text-slate-100">
               {provider.name}
             </h3>
-            <span className="rounded-full bg-indigo-100 px-2 py-0.5 text-xs font-medium text-indigo-700 dark:bg-indigo-950 dark:text-indigo-300">
-              第三方中转
-            </span>
+            {isOfficial ? (
+              <span className="rounded-full bg-amber-100 px-2 py-0.5 text-xs font-medium text-amber-800 dark:bg-amber-950 dark:text-amber-300">
+                官方 API Key
+              </span>
+            ) : (
+              <span className="rounded-full bg-indigo-100 px-2 py-0.5 text-xs font-medium text-indigo-700 dark:bg-indigo-950 dark:text-indigo-300">
+                第三方中转
+              </span>
+            )}
             {isActive && (
               <span className="inline-flex items-center gap-1 rounded-full bg-emerald-100 px-2 py-0.5 text-xs font-medium text-emerald-700 dark:bg-emerald-950 dark:text-emerald-300">
                 <CheckCircle2 className="h-3.5 w-3.5" aria-hidden="true" />
@@ -72,7 +96,9 @@ export function ProviderCard({
           <div className="space-y-1.5 text-sm text-slate-600 dark:text-slate-400">
             <div className="flex items-center gap-2">
               <Globe className="h-4 w-4 shrink-0 text-slate-400" aria-hidden="true" />
-              <span className="truncate font-mono text-xs">{settings.base_url}</span>
+              <span className={isOfficial ? "text-xs" : "truncate font-mono text-xs"}>
+                {endpointText}
+              </span>
             </div>
 
             <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
@@ -81,7 +107,7 @@ export function ProviderCard({
                 <span className="font-mono text-xs">{maskApiKey(settings.api_key)}</span>
               </span>
               <span className="rounded bg-slate-100 px-1.5 py-0.5 font-mono text-[11px] text-slate-600 dark:bg-slate-800 dark:text-slate-300">
-                {authFieldLabel(settings.auth_field)}
+                {credentialField}
               </span>
             </div>
 
@@ -101,7 +127,7 @@ export function ProviderCard({
           </div>
         </div>
 
-        <div className="shrink-0">
+        <div className="flex shrink-0 flex-col items-end gap-2">
           {isActive ? (
             <span className="inline-flex items-center rounded-lg border border-emerald-200 bg-emerald-50 px-3 py-1.5 text-sm font-medium text-emerald-700 dark:border-emerald-900 dark:bg-emerald-950/60 dark:text-emerald-300">
               已生效
@@ -116,6 +142,44 @@ export function ProviderCard({
               {isSwitching ? "切换中..." : "切换"}
             </button>
           )}
+
+          <div className="flex items-center gap-1">
+            <button
+              type="button"
+              onClick={() => onEdit(provider)}
+              className="inline-flex items-center gap-1 rounded-md px-2 py-1 text-xs font-medium text-slate-600 transition hover:bg-slate-100 hover:text-slate-900 dark:text-slate-400 dark:hover:bg-slate-800 dark:hover:text-slate-100"
+            >
+              <Pencil className="h-3.5 w-3.5" aria-hidden="true" />
+              编辑
+            </button>
+            <button
+              type="button"
+              disabled={isDuplicating}
+              onClick={() => onDuplicate(provider)}
+              className="inline-flex items-center gap-1 rounded-md px-2 py-1 text-xs font-medium text-slate-600 transition hover:bg-slate-100 hover:text-slate-900 disabled:cursor-not-allowed disabled:opacity-50 dark:text-slate-400 dark:hover:bg-slate-800 dark:hover:text-slate-100"
+            >
+              <Copy className="h-3.5 w-3.5" aria-hidden="true" />
+              {isDuplicating ? "复制中..." : "复制"}
+            </button>
+            <button
+              type="button"
+              aria-disabled={isActive}
+              title={
+                isActive
+                  ? "无法删除当前生效的 Provider，请先切换至其他 Provider 后再删除"
+                  : "删除该 Provider"
+              }
+              onClick={() => onDeleteRequest(provider)}
+              className={`inline-flex items-center gap-1 rounded-md px-2 py-1 text-xs font-medium transition ${
+                isActive
+                  ? "cursor-not-allowed text-slate-400 dark:text-slate-600"
+                  : "text-rose-600 hover:bg-rose-50 hover:text-rose-700 dark:text-rose-400 dark:hover:bg-rose-950/50 dark:hover:text-rose-300"
+              }`}
+            >
+              <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
+              删除
+            </button>
+          </div>
         </div>
       </div>
     </article>

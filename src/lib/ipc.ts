@@ -4,6 +4,7 @@ import type {
   CreateProviderInput,
   TargetAgent,
   TargetAgentSnapshot,
+  UpdateProviderInput,
 } from "@/types/provider";
 
 export async function getTargetAgentSnapshot(
@@ -19,6 +20,34 @@ export async function addProvider(
 ): Promise<TargetAgentSnapshot> {
   return invoke<TargetAgentSnapshot>("add_provider", {
     input,
+  });
+}
+
+export async function updateProvider(
+  input: UpdateProviderInput,
+): Promise<TargetAgentSnapshot> {
+  return invoke<TargetAgentSnapshot>("update_provider", {
+    input,
+  });
+}
+
+export async function duplicateProvider(
+  targetAgent: TargetAgent,
+  providerId: string,
+): Promise<TargetAgentSnapshot> {
+  return invoke<TargetAgentSnapshot>("duplicate_provider", {
+    targetAgent,
+    providerId,
+  });
+}
+
+export async function deleteProvider(
+  targetAgent: TargetAgent,
+  providerId: string,
+): Promise<TargetAgentSnapshot> {
+  return invoke<TargetAgentSnapshot>("delete_provider", {
+    targetAgent,
+    providerId,
   });
 }
 

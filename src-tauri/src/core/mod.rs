@@ -10,7 +10,7 @@ pub mod store;
 
 pub use domain::{
     ClaudeAuthField, ClaudeModelConfig, ClaudeProviderSettings, CreateProviderInput, Provider,
-    ProviderSpec, TargetAgent, TargetAgentSnapshot,
+    ProviderSpec, TargetAgent, TargetAgentSnapshot, UpdateProviderInput,
 };
 pub use error::CoreError;
 pub use paths::EnvironmentPaths;

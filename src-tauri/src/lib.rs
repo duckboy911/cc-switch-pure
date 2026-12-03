@@ -19,6 +19,9 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             commands::get_target_agent_snapshot,
             commands::add_provider,
+            commands::update_provider,
+            commands::duplicate_provider,
+            commands::delete_provider,
             commands::switch_provider,
         ])
         .run(tauri::generate_context!())
