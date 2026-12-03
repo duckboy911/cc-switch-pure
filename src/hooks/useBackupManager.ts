@@ -1,0 +1,88 @@
+import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
+import { backupsApi } from "@/lib/api";
+
+const BACKUP_LOCATIONS_KEY = ["backup-locations"];
+
+export function useBackupManager() {
+  const queryClient = useQueryClient();
+
+  const {
+    data: backups = [],
+    isLoading,
+    refetch,
+  } = useQuery({
+    queryKey: ["db-backups"],
+    queryFn: () => backupsApi.listDbBackups(),
+  });
+
+  const refreshAll = async () => {
+    await refetch();
+    await queryClient.invalidateQueries({ queryKey: BACKUP_LOCATIONS_KEY });
+  };
+
+  const createMutation = useMutation({
+    mutationFn: () => backupsApi.createDbBackup(),
+    onSuccess: refreshAll,
+  });
+
+  const restoreMutation = useMutation({
+    mutationFn: (filename: string) => backupsApi.restoreDbBackup(filename),
+    onSuccess: async () => {
+      await queryClient.invalidateQueries();
+      await refetch();
+    },
+  });
+
+  const renameMutation = useMutation({
+    mutationFn: ({
+      oldFilename,
+      newName,
+    }: {
+      oldFilename: string;
+      newName: string;
+    }) => backupsApi.renameDbBackup(oldFilename, newName),
+    onSuccess: () => refetch(),
+  });
+
+  const deleteMutation = useMutation({
+    mutationFn: (filename: string) => backupsApi.deleteDbBackup(filename),
+    onSuccess: refreshAll,
+  });
+
+  return {
+    backups,
+    isLoading,
+    create: createMutation.mutateAsync,
+    isCreating: createMutation.isPending,
+    restore: restoreMutation.mutateAsync,
+    isRestoring: restoreMutation.isPending,
+    rename: renameMutation.mutateAsync,
+    isRenaming: renameMutation.isPending,
+    remove: deleteMutation.mutateAsync,
+    isDeleting: deleteMutation.isPending,
+  };
+}
+
+export function useBackupLocations() {
+  const queryClient = useQueryClient();
+
+  const query = useQuery({
+    queryKey: BACKUP_LOCATIONS_KEY,
+    queryFn: () => backupsApi.listBackupLocations(),
+  });
+
+  const deleteMutation = useMutation({
+    mutationFn: (id: string) => backupsApi.deleteBackupLocation(id),
+    onSuccess: async () => {
+      await queryClient.invalidateQueries({ queryKey: BACKUP_LOCATIONS_KEY });
+    },
+  });
+
+  return {
+    locations: query.data ?? [],
+    isLoading: query.isLoading,
+    isError: query.isError,
+    remove: deleteMutation.mutateAsync,
+    isDeleting: deleteMutation.isPending,
+  };
+}

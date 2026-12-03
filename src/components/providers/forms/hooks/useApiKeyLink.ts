@@ -1,0 +1,109 @@
+import { useMemo } from "react";
+import type { AppId } from "@/lib/api";
+import type { ProviderCategory } from "@/types";
+import type { ProviderPreset } from "@/config/claudeProviderPresets";
+import type { CodexProviderPreset } from "@/config/codexProviderPresets";
+import { extractCodexBaseUrl } from "@/utils/codexConfigUtils";
+
+type PresetEntry = {
+  id: string;
+  preset: ProviderPreset | CodexProviderPreset;
+};
+
+interface UseApiKeyLinkProps {
+  appId: AppId;
+  category?: ProviderCategory;
+  selectedPresetId: string | null;
+  presetEntries: PresetEntry[];
+  formWebsiteUrl: string;
+  /** 表单当前的请求地址；没选预设（编辑已有供应商）时按它反查预设 */
+  formBaseUrl?: string;
+}
+
+const LINK_CATEGORIES: ReadonlyArray<ProviderCategory | undefined> = [
+  "cn_official",
+  "aggregator",
+  "third_party",
+];
+
+function presetLinkUrl(preset: PresetEntry["preset"]): string {
+  if (LINK_CATEGORIES.includes(preset.category)) {
+    return preset.apiKeyUrl || preset.websiteUrl || "";
+  }
+  return preset.websiteUrl || "";
+}
+
+function normalizeBaseUrl(url: string | null | undefined): string {
+  return (url ?? "").trim().toLowerCase().replace(/\/+$/, "");
+}
+
+function presetBaseUrl(appId: AppId, preset: PresetEntry["preset"]): string {
+  if (appId === "codex") {
+    const config = (preset as CodexProviderPreset).config;
+    return typeof config === "string" ? (extractCodexBaseUrl(config) ?? "") : "";
+  }
+  const env = (preset as ProviderPreset).settingsConfig?.env as
+    | Record<string, unknown>
+    | undefined;
+  return typeof env?.ANTHROPIC_BASE_URL === "string"
+    ? env.ANTHROPIC_BASE_URL
+    : "";
+}
+
+/**
+ * 管理 API Key 获取链接的显示和 URL
+ */
+export function useApiKeyLink({
+  appId,
+  category,
+  selectedPresetId,
+  presetEntries,
+  formWebsiteUrl,
+  formBaseUrl,
+}: UseApiKeyLinkProps) {
+  const shouldShowApiKeyLink = useMemo(() => {
+    return (
+      category !== "official" &&
+      (category === "cn_official" ||
+        category === "aggregator" ||
+        category === "third_party")
+    );
+  }, [category]);
+
+  const currentPresetEntry = useMemo(() => {
+    if (selectedPresetId && selectedPresetId !== "custom") {
+      return presetEntries.find((item) => item.id === selectedPresetId);
+    }
+    return undefined;
+  }, [selectedPresetId, presetEntries]);
+
+  const matchedPreset = useMemo(() => {
+    if (currentPresetEntry) return undefined;
+    const target = normalizeBaseUrl(formBaseUrl);
+    if (!target) return undefined;
+    const matches = presetEntries
+      .map((entry) => entry.preset)
+      .filter(
+        (preset) => normalizeBaseUrl(presetBaseUrl(appId, preset)) === target,
+      );
+    const [first] = matches;
+    if (!first || !presetLinkUrl(first)) return undefined;
+    const consistent = matches.every(
+      (preset) => presetLinkUrl(preset) === presetLinkUrl(first),
+    );
+    return consistent ? first : undefined;
+  }, [appId, currentPresetEntry, formBaseUrl, presetEntries]);
+
+  const linkPreset = currentPresetEntry?.preset ?? matchedPreset;
+
+  const getWebsiteUrl = useMemo(() => {
+    if (linkPreset) return presetLinkUrl(linkPreset);
+    return formWebsiteUrl || "";
+  }, [linkPreset, formWebsiteUrl]);
+
+  return {
+    shouldShowApiKeyLink:
+      appId === "claude" || appId === "codex" ? shouldShowApiKeyLink : false,
+    websiteUrl: getWebsiteUrl,
+  };
+}

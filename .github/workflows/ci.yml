@@ -8,9 +8,6 @@ on:
   pull_request:
   workflow_dispatch:
 
-permissions:
-  contents: read
-
 concurrency:
   group: ci-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
@@ -18,9 +15,13 @@ concurrency:
 jobs:
   checks:
     name: Checks
+    permissions:
+      contents: read
     uses: ./.github/workflows/checks.yml
 
   build-bundles:
     name: Build Bundles
     needs: checks
+    permissions:
+      contents: read
     uses: ./.github/workflows/build-bundles.yml

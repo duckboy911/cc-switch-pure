@@ -1,23 +1,37 @@
-import { fileURLToPath, URL } from "node:url";
+import path from "node:path";
 import { defineConfig } from "vite";
 import react from "@vitejs/plugin-react";
+import { codeInspectorPlugin } from "code-inspector-plugin";
 
-export default defineConfig({
-  plugins: [react()],
+export default defineConfig(({ command }) => ({
+  root: "src",
+  publicDir: "../public",
+  plugins: [
+    command === "serve" &&
+      codeInspectorPlugin({
+        bundler: "vite",
+      }),
+    react(),
+  ].filter(Boolean),
   base: "./",
-  clearScreen: false,
-  envPrefix: ["VITE_", "TAURI_"],
-  resolve: {
-    alias: {
-      "@": fileURLToPath(new URL("./src", import.meta.url)),
+  build: {
+    outDir: "../dist",
+    emptyOutDir: true,
+    rollupOptions: {
+      input: {
+        main: path.resolve(__dirname, "src/index.html"),
+      },
     },
   },
   server: {
-    port: 1420,
+    port: 3000,
     strictPort: true,
   },
-  build: {
-    outDir: "dist",
-    emptyOutDir: true,
+  resolve: {
+    alias: {
+      "@": path.resolve(__dirname, "./src"),
+    },
   },
-});
+  clearScreen: false,
+  envPrefix: ["VITE_", "TAURI_"],
+}));

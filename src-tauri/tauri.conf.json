@@ -5,7 +5,7 @@
   "identifier": "com.ccswitchpure.desktop",
   "build": {
     "frontendDist": "../dist",
-    "devUrl": "http://localhost:1420",
+    "devUrl": "http://localhost:3000",
     "beforeDevCommand": "pnpm run dev:renderer",
     "beforeBuildCommand": "pnpm run build:renderer"
   },
@@ -14,17 +14,22 @@
       {
         "label": "main",
         "title": "CC Switch Pure",
-        "width": 960,
-        "height": 680,
-        "minWidth": 760,
-        "minHeight": 540,
+        "width": 1000,
+        "height": 650,
+        "minWidth": 900,
+        "minHeight": 600,
+        "visible": false,
         "resizable": true,
         "fullscreen": false,
         "center": true
       }
     ],
     "security": {
-      "csp": "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self' data:; connect-src 'self' ipc: http://ipc.localhost"
+      "csp": "default-src 'self'; img-src 'self' data:; script-src 'self' 'sha256-ls27Lc1OytcVawXPVMplz6LyKz2i9KYAVBw3u79qyB4='; style-src 'self' 'unsafe-inline'; connect-src 'self' ipc: http://ipc.localhost",
+      "assetProtocol": {
+        "enable": true,
+        "scope": []
+      }
     }
   },
   "bundle": {
@@ -36,8 +41,8 @@
     "copyright": "Copyright (c) 2026 CC Switch Pure Contributors",
     "license": "MIT",
     "category": "DeveloperTool",
-    "shortDescription": "Minimal offline API provider switcher for Claude Code and Codex",
-    "longDescription": "CC Switch Pure is a minimal, strictly offline desktop utility for switching API endpoints, keys, and models for Claude Code and Codex while leaving all non-owned user settings untouched.",
+    "shortDescription": "Minimal provider & local proxy switcher for Claude Code and Codex",
+    "longDescription": "CC Switch Pure is a deeply stripped, lightweight desktop switcher and local proxy router for Claude Code and Codex — free of Skills, MCP, Prompts, Plugins, Sessions, Usage tracking, and sponsor bloat.",
     "icon": [
       "icons/32x32.png",
       "icons/128x128.png",
@@ -61,7 +66,8 @@
       },
       "wix": {
         "language": "en-US",
-        "upgradeCode": "46c79295-30cc-54cd-9f33-ecdab0771860"
+        "upgradeCode": "46c79295-30cc-54cd-9f33-ecdab0771860",
+        "template": "wix/per-user-main.wxs"
       }
     }
   }

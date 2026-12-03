@@ -1,0 +1,327 @@
+//! Small, versioned caches for reads on the proxy hot path. Never cache errors.
+//! SQLite update hooks invalidate affected tables, and the backup API invalidates
+//! hook-backed caches. The disk-backed failover reader checks SQLite commits directly.
+
+use super::dao::failover::FailoverReader;
+use crate::{error::AppError, provider::Provider, proxy::types::AppProxyConfig};
+use std::{
+    collections::HashMap,
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Mutex, RwLock,
+    },
+};
+
+pub(crate) struct ReadCache<V> {
+    generation: AtomicU64,
+    values: RwLock<HashMap<String, (u64, V)>>,
+}
+
+impl<V> Default for ReadCache<V> {
+    fn default() -> Self {
+        Self {
+            generation: AtomicU64::new(0),
+            values: RwLock::new(HashMap::new()),
+        }
+    }
+}
+
+impl<V: Clone> ReadCache<V> {
+    pub(super) fn invalidate(&self) {
+        self.generation.fetch_add(1, Ordering::AcqRel);
+    }
+
+    pub(crate) fn get(&self, key: &str) -> Option<V> {
+        let generation = self.generation.load(Ordering::Acquire);
+        let values = self.values.read().ok()?;
+        values
+            .get(key)
+            .filter(|(version, _)| *version == generation)
+            .map(|(_, value)| value.clone())
+    }
+
+    pub(crate) fn get_or_load(
+        &self,
+        key: &str,
+        load: impl FnOnce() -> Result<V, AppError>,
+    ) -> Result<V, AppError> {
+        if let Some(value) = self.get(key) {
+            return Ok(value);
+        }
+        // Stamp BEFORE loading. A concurrent write/restore must never label an
+        // old query result with the new generation. No cache lock is held during IO.
+        let generation = self.generation.load(Ordering::Acquire);
+        let value = load()?;
+        if generation == self.generation.load(Ordering::Acquire) {
+            let mut values = self.values.write().unwrap_or_else(|e| e.into_inner());
+            values.retain(|_, (version, _)| *version == generation);
+            if values.len() >= 512 {
+                values.clear();
+            }
+            values.insert(key.to_owned(), (generation, value.clone()));
+        }
+        Ok(value)
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct ProxyReadCache {
+    pub proxy: ReadCache<AppProxyConfig>,
+    pub settings: ReadCache<Option<String>>,
+    pub providers: ReadCache<Option<Provider>>,
+    pub provider_exists: ReadCache<bool>,
+    pub current_provider: ReadCache<Option<String>>,
+    pub failover: ReadCache<Vec<Provider>>,
+    pub(super) failover_reader: Option<Mutex<FailoverReader>>,
+}
+
+impl ProxyReadCache {
+    pub(super) fn invalidate_table(&self, table: &str) {
+        match table {
+            "proxy_config" => self.proxy.invalidate(),
+            "settings" => self.settings.invalidate(),
+            "providers" | "provider_endpoints" => {
+                self.providers.invalidate();
+                self.provider_exists.invalidate();
+                self.current_provider.invalidate();
+                self.failover.invalidate();
+            }
+            _ => {}
+        }
+    }
+
+    pub(super) fn invalidate_all(&self) {
+        for table in ["proxy_config", "settings", "providers"] {
+            self.invalidate_table(table);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::app_config::AppType;
+    use crate::database::Database;
+    use crate::proxy::types::PrivacyFilterConfig;
+    use std::sync::{mpsc, Arc};
+    use std::time::Duration;
+
+    #[test]
+    fn invalidation_during_load_cannot_publish_stale_values() {
+        let cache = ReadCache::<String>::default();
+        assert_eq!(
+            cache
+                .get_or_load("key", || {
+                    cache.invalidate();
+                    Ok("old".into())
+                })
+                .unwrap(),
+            "old"
+        );
+        assert!(cache.get("key").is_none());
+        assert_eq!(
+            cache.get_or_load("key", || Ok("new".into())).unwrap(),
+            "new"
+        );
+    }
+
+    #[test]
+    fn proxy_daos_support_startup_without_a_current_tokio_runtime() {
+        let db = Database::memory().unwrap();
+        let config = futures::executor::block_on(db.get_global_proxy_config()).unwrap();
+        assert_eq!(config.listen_address, "127.0.0.1");
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn warm_proxy_reads_do_not_wait_for_the_database_mutex() {
+        let _home = crate::test_support::TestHome::new();
+        let db = Arc::new(if crate::config::sqlite_unsupported_in_temp_dir() {
+            Database::memory().unwrap()
+        } else {
+            Database::init().unwrap()
+        });
+        let provider = Provider::with_id(
+            "cached".into(),
+            "Cached".into(),
+            serde_json::json!({}),
+            None,
+        );
+        db.save_provider(&AppType::Claude, &provider).unwrap();
+        db.set_current_provider(&AppType::Claude, "cached").unwrap();
+        db.add_to_failover_queue(&AppType::Claude, "cached")
+            .unwrap();
+
+        db.get_proxy_config_for_app(&AppType::Claude).await.unwrap();
+        for key in [
+            "rectifier_config",
+            "optimizer_config",
+            "privacy_filter_config",
+        ] {
+            db.get_setting(key).unwrap();
+        }
+        db.provider_exists("cached", &AppType::Claude).unwrap();
+        db.get_provider_by_id("cached", &AppType::Claude).unwrap();
+        db.get_current_provider(&AppType::Claude).unwrap();
+        db.get_failover_providers(&AppType::Claude).unwrap();
+
+        let guard = db.conn.lock().unwrap();
+        let worker_db = db.clone();
+        let (tx, rx) = mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(async {
+                    worker_db
+                        .get_proxy_config_for_app(&AppType::Claude)
+                        .await
+                        .unwrap();
+                });
+            worker_db.get_rectifier_config().unwrap();
+            worker_db.get_optimizer_config().unwrap();
+            worker_db.get_privacy_filter_config().unwrap();
+            assert!(worker_db
+                .provider_exists("cached", &AppType::Claude)
+                .unwrap());
+            worker_db
+                .get_provider_by_id("cached", &AppType::Claude)
+                .unwrap();
+            worker_db.get_current_provider(&AppType::Claude).unwrap();
+            worker_db.get_failover_providers(&AppType::Claude).unwrap();
+            let _ = tx.send(());
+        });
+        let completed = rx.recv_timeout(Duration::from_secs(2));
+        drop(guard);
+        worker.join().unwrap();
+        completed.expect("warm proxy reads acquired the SQLite mutex");
+    }
+
+    #[tokio::test]
+    async fn writes_deletes_and_rollbacks_invalidate_proxy_reads() {
+        let db = Database::memory().unwrap();
+        let mut config = db.get_proxy_config_for_app(&AppType::Claude).await.unwrap();
+        config.max_retries = 2;
+        db.update_proxy_config_for_app(config).await.unwrap();
+        assert_eq!(
+            db.get_proxy_config_for_app(&AppType::Claude)
+                .await
+                .unwrap()
+                .max_retries,
+            2
+        );
+        assert!(!db.get_privacy_filter_config().unwrap().enabled);
+        db.set_privacy_filter_config(&PrivacyFilterConfig {
+            enabled: true,
+            filter_tool_results: true,
+        })
+        .unwrap();
+        assert!(db.get_privacy_filter_config().unwrap().enabled);
+
+        for _ in 0..2 {
+            db.set_privacy_filter_config(&PrivacyFilterConfig {
+                enabled: true,
+                filter_tool_results: true,
+            })
+            .unwrap();
+            assert!(db.get_privacy_filter_config().unwrap().enabled);
+            db.conn
+                .lock()
+                .unwrap()
+                .prepare_cached("DELETE FROM settings")
+                .unwrap()
+                .execute([])
+                .unwrap();
+            assert!(!db.get_privacy_filter_config().unwrap().enabled);
+        }
+
+        // Verify transaction rollback invalidates cached settings.
+        db.set_privacy_filter_config(&PrivacyFilterConfig {
+            enabled: false,
+            filter_tool_results: false,
+        })
+        .unwrap();
+        db.conn
+            .lock()
+            .unwrap()
+            .execute_batch(
+                "BEGIN; UPDATE settings SET value = '{\"enabled\":true,\"filterToolResults\":true}' WHERE key = 'privacy_filter_config';",
+            )
+            .unwrap();
+        assert!(db.get_privacy_filter_config().unwrap().enabled);
+        db.conn.lock().unwrap().execute_batch("ROLLBACK").unwrap();
+        assert!(!db.get_privacy_filter_config().unwrap().enabled);
+
+        let mut provider =
+            Provider::with_id("cached".into(), "Old".into(), serde_json::json!({}), None);
+        assert!(!db.provider_exists("cached", &AppType::Claude).unwrap());
+        db.save_provider(&AppType::Claude, &provider).unwrap();
+        assert!(db.provider_exists("cached", &AppType::Claude).unwrap());
+        assert_eq!(
+            db.get_provider_by_id("cached", &AppType::Claude)
+                .unwrap()
+                .unwrap()
+                .name,
+            "Old"
+        );
+        assert!(db
+            .get_failover_providers(&AppType::Claude)
+            .unwrap()
+            .is_empty());
+        provider.name = "New".into();
+        db.save_provider(&AppType::Claude, &provider).unwrap();
+        db.add_to_failover_queue(&AppType::Claude, "cached")
+            .unwrap();
+        assert_eq!(
+            db.get_provider_by_id("cached", &AppType::Claude)
+                .unwrap()
+                .unwrap()
+                .name,
+            "New"
+        );
+        assert_eq!(
+            db.get_failover_providers(&AppType::Claude).unwrap().len(),
+            1
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn health_write_waits_off_the_async_executor() {
+        let db = Database::memory().unwrap();
+        db.save_provider(
+            &AppType::Claude,
+            &Provider::with_id(
+                "fixture".into(),
+                "Fixture".into(),
+                serde_json::json!({}),
+                None,
+            ),
+        )
+        .unwrap();
+        let worker_db = db.clone();
+        let (locked_tx, locked_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let holder = std::thread::spawn(move || {
+            let _guard = worker_db.conn.lock().unwrap();
+            locked_tx.send(()).unwrap();
+            release_rx.recv_timeout(Duration::from_secs(3)).ok();
+        });
+        locked_rx.recv().unwrap();
+        let start = std::time::Instant::now();
+        let heartbeat = async {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            let _ = release_tx.send(());
+            assert!(
+                start.elapsed() < Duration::from_secs(2),
+                "SQLite blocked Tokio"
+            );
+        };
+        let (_, result) = tokio::join!(
+            heartbeat,
+            db.update_provider_health_with_threshold("fixture", &AppType::Claude, true, None, 3)
+        );
+        holder.join().unwrap();
+        result.unwrap();
+    }
+}

@@ -1,0 +1,395 @@
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useTranslation } from "react-i18next";
+import { Loader2 } from "lucide-react";
+import { Button } from "@/components/ui/button";
+import { FullScreenPanel } from "@/components/common/FullScreenPanel";
+import { APP_DISPLAY_NAME } from "@/components/shell/AppGlyph";
+import {
+  PresetStepContext,
+  type PresetStepState,
+} from "@/components/providers/forms/presetStep";
+import type { Provider, CustomEndpoint } from "@/types";
+import type { AppId } from "@/lib/api";
+import { providersApi } from "@/lib/api";
+import type {
+  EditorConflictPolicy,
+  ProviderEditorSave,
+} from "@/lib/api/providers";
+import { useLiveEditConflict } from "@/components/providers/LiveEditConflictDialog";
+import { toastEditorViewFailed } from "@/components/providers/forms/hooks/useDraftEditorProjection";
+import {
+  ProviderForm,
+  type ProviderFormValues,
+} from "@/components/providers/forms/ProviderForm";
+import { providerPresets } from "@/config/claudeProviderPresets";
+import { codexProviderPresets } from "@/config/codexProviderPresets";
+import { extractCodexBaseUrl } from "@/utils/codexConfigUtils";
+import type { AppMode } from "@/types/proxy";
+import { appHas } from "@/config/appSpecs";
+
+interface AddProviderDialogProps {
+  open: boolean;
+  onOpenChange: (open: boolean) => void;
+  appId: AppId;
+  onSubmit: (
+    provider: Omit<Provider, "id"> & {
+      editorSave?: ProviderEditorSave;
+    },
+  ) => Promise<void> | void;
+  /** 从供应商页哪一格打开的，见 ProviderForm 的同名参数 */
+  modeView?: AppMode;
+}
+
+export function AddProviderDialog({
+  open,
+  onOpenChange,
+  appId,
+  onSubmit,
+  modeView,
+}: AddProviderDialogProps) {
+  const { t } = useTranslation();
+  // 两步：先选预设，再填写（每次打开都从第 1 步开始）
+  const [step, setStep] = useState<"pick" | "form">("pick");
+  const [pickerHost, setPickerHost] = useState<HTMLDivElement | null>(null);
+  useEffect(() => {
+    if (open) setStep("pick");
+  }, [open, appId]);
+  const selectorCount = useRef(0);
+  const registerSelector = useCallback(() => {
+    selectorCount.current += 1;
+    return () => {
+      selectorCount.current -= 1;
+    };
+  }, []);
+  const stepState = useMemo<PresetStepState>(
+    () => ({ appId, step, setStep, host: pickerHost, registerSelector }),
+    [appId, step, pickerHost, registerSelector],
+  );
+  const formSessionSequence = useRef(0);
+  const formSessionToken = useMemo(
+    () => ++formSessionSequence.current,
+    [appId, open],
+  );
+  const currentFormSessionToken = useRef(formSessionToken);
+  currentFormSessionToken.current = formSessionToken;
+  const [formSubmittingState, setFormSubmittingState] = useState({
+    token: formSessionToken,
+    submitting: false,
+  });
+  const isFormSubmitting =
+    formSubmittingState.token === formSessionToken &&
+    formSubmittingState.submitting;
+  const handleSubmittingChange = useCallback(
+    (submitting: boolean) => {
+      if (currentFormSessionToken.current === formSessionToken) {
+        setFormSubmittingState({ token: formSessionToken, submitting });
+      }
+    },
+    [formSessionToken],
+  );
+  // 表单用了聚合的简化布局：页头应用名后标「聚合模式」
+  const [stackLayoutState, setStackLayoutState] = useState({
+    token: formSessionToken,
+    stackLayout: false,
+  });
+  const stackLayout =
+    stackLayoutState.token === formSessionToken && stackLayoutState.stackLayout;
+  const handleStackLayoutChange = useCallback(
+    (next: boolean) => {
+      if (currentFormSessionToken.current === formSessionToken) {
+        setStackLayoutState({ token: formSessionToken, stackLayout: next });
+      }
+    },
+    [formSessionToken],
+  );
+
+  // Claude：预设的关键字段套在当前 live 上显示（去掉当前供应商的关键字段），保存时
+  // 其余部分的改动写进 live，这份底也用来三方比较。
+  const [claudeLiveBase, setClaudeLiveBase] = useState<Record<
+    string,
+    unknown
+  > | null>(null);
+  const [claudeBaseLoaded, setClaudeBaseLoaded] = useState(false);
+  // Codex：表单把预设投影到当前配置文件上显示，投影结果就是保存时三方比较的底。
+  const [draftEditorBaseState, setDraftEditorBaseState] = useState<{
+    token: number;
+    value: {
+      base: Record<string, unknown>;
+      draft?: Record<string, unknown>;
+    } | null;
+  }>({ token: formSessionToken, value: null });
+  const draftEditorBase =
+    draftEditorBaseState.token === formSessionToken
+      ? draftEditorBaseState.value
+      : null;
+  const handleDraftEditorBase = useCallback(
+    (base: Record<string, unknown> | null, draft?: Record<string, unknown>) => {
+      if (currentFormSessionToken.current === formSessionToken) {
+        setDraftEditorBaseState({
+          token: formSessionToken,
+          value: base ? { base, draft } : null,
+        });
+      }
+    },
+    [formSessionToken],
+  );
+  const projectsDraft = appId !== "claude" && appHas(appId, "editorView");
+  const { submitWithConflictRetry, conflictDialog } =
+    useLiveEditConflict(formSessionToken);
+
+  useEffect(() => {
+    if (!open || appId !== "claude") {
+      setClaudeLiveBase(null);
+      setClaudeBaseLoaded(false);
+      return;
+    }
+    let cancelled = false;
+    providersApi
+      .getEditorView(appId, {})
+      .then((view) => {
+        if (!cancelled) setClaudeLiveBase(view.settings);
+      })
+      .catch((error: unknown) => {
+        if (!cancelled) {
+          setClaudeLiveBase(null);
+          toastEditorViewFailed(t, error);
+        }
+      })
+      .finally(() => {
+        if (!cancelled) setClaudeBaseLoaded(true);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [open, appId, t]);
+
+  const closeDialog = useCallback(() => {
+    setDraftEditorBaseState({ token: formSessionToken, value: null });
+    onOpenChange(false);
+  }, [onOpenChange, formSessionToken]);
+
+  const handlePanelClose = useCallback(() => {
+    if (step === "form") {
+      setStep("pick");
+      return;
+    }
+    closeDialog();
+  }, [closeDialog, step]);
+
+  const handleSubmit = useCallback(
+    async (values: ProviderFormValues) => {
+      const parsedConfig = JSON.parse(values.settingsConfig) as Record<
+        string,
+        unknown
+      >;
+
+      const providerData: Omit<Provider, "id"> = {
+        name: values.name.trim(),
+        notes: values.notes?.trim() || undefined,
+        websiteUrl: values.websiteUrl?.trim() || undefined,
+        settingsConfig: parsedConfig,
+        icon: values.icon?.trim() || undefined,
+        iconColor: values.iconColor?.trim() || undefined,
+        ...(values.presetCategory ? { category: values.presetCategory } : {}),
+        ...(values.meta ? { meta: values.meta } : {}),
+      };
+
+      const hasCustomEndpoints =
+        providerData.meta?.custom_endpoints &&
+        Object.keys(providerData.meta.custom_endpoints).length > 0;
+
+      if (!hasCustomEndpoints) {
+        const urlSet = new Set<string>();
+
+        const addUrl = (rawUrl?: string) => {
+          const url = (rawUrl || "").trim().replace(/\/+$/, "");
+          if (url && url.startsWith("http")) {
+            urlSet.add(url);
+          }
+        };
+
+        if (values.presetId) {
+          if (appId === "claude") {
+            const presetIndex = parseInt(
+              values.presetId.replace("claude-", ""),
+            );
+            if (
+              !isNaN(presetIndex) &&
+              presetIndex >= 0 &&
+              presetIndex < providerPresets.length
+            ) {
+              const preset = providerPresets[presetIndex];
+              if (preset?.endpointCandidates) {
+                preset.endpointCandidates.forEach(addUrl);
+              }
+            }
+          } else if (appId === "codex") {
+            const presetIndex = parseInt(values.presetId.replace("codex-", ""));
+            if (
+              !isNaN(presetIndex) &&
+              presetIndex >= 0 &&
+              presetIndex < codexProviderPresets.length
+            ) {
+              const preset = codexProviderPresets[presetIndex];
+              if (Array.isArray(preset.endpointCandidates)) {
+                preset.endpointCandidates.forEach(addUrl);
+              }
+            }
+          }
+        }
+
+        if (appId === "claude") {
+          const env = parsedConfig.env as Record<string, any> | undefined;
+          if (env?.ANTHROPIC_BASE_URL) {
+            addUrl(env.ANTHROPIC_BASE_URL);
+          }
+        } else if (appId === "codex") {
+          const config = parsedConfig.config as string | undefined;
+          if (config) {
+            const extractedBaseUrl = extractCodexBaseUrl(config);
+            if (extractedBaseUrl) {
+              addUrl(extractedBaseUrl);
+            }
+          }
+        }
+
+        const urls = Array.from(urlSet);
+        if (urls.length > 0) {
+          const now = Date.now();
+          const customEndpoints: Record<string, CustomEndpoint> = {};
+          urls.forEach((url) => {
+            customEndpoints[url] = {
+              url,
+              addedAt: now,
+              lastUsed: undefined,
+            };
+          });
+
+          providerData.meta = {
+            ...(providerData.meta ?? {}),
+            custom_endpoints: customEndpoints,
+          };
+        }
+      }
+
+      const editorBase =
+        appId === "claude"
+          ? claudeLiveBase && { base: claudeLiveBase }
+          : projectsDraft
+            ? draftEditorBase
+            : null;
+      const submit = async (onConflict: EditorConflictPolicy) => {
+        await onSubmit({
+          ...providerData,
+          ...(editorBase ? { editorSave: { ...editorBase, onConflict } } : {}),
+        });
+        if (currentFormSessionToken.current === formSessionToken) {
+          closeDialog();
+        }
+      };
+      await submitWithConflictRetry(submit);
+    },
+    [
+      appId,
+      onSubmit,
+      closeDialog,
+      claudeLiveBase,
+      projectsDraft,
+      draftEditorBase,
+      submitWithConflictRetry,
+      formSessionToken,
+    ],
+  );
+
+  const waitingForClaudeBase = appId === "claude" && !claudeBaseLoaded;
+
+  useEffect(() => {
+    if (open && !waitingForClaudeBase && selectorCount.current === 0) {
+      setStep("form");
+    }
+  }, [open, waitingForClaudeBase, appId]);
+
+  const footer =
+    step === "form" ? (
+      <>
+        <Button
+          type="button"
+          variant="neutral"
+          size="regular"
+          onClick={closeDialog}
+        >
+          {t("common.cancel")}
+        </Button>
+        <Button
+          type="submit"
+          form="provider-form"
+          variant="solid"
+          size="regular"
+          disabled={isFormSubmitting}
+        >
+          {isFormSubmitting && <Loader2 className="h-4 w-4 animate-spin" />}
+          {t("common.add")}
+        </Button>
+      </>
+    ) : null;
+
+  const form = (
+    <ProviderForm
+      key={formSessionToken}
+      appId={appId}
+      submitLabel={t("common.add")}
+      modeView={modeView}
+      onStackLayoutChange={handleStackLayoutChange}
+      onSubmit={handleSubmit}
+      onCancel={closeDialog}
+      onSubmittingChange={handleSubmittingChange}
+      showButtons={false}
+      claudeLiveBase={
+        appId === "claude" ? (claudeLiveBase ?? undefined) : undefined
+      }
+      onEditorBaseChange={projectsDraft ? handleDraftEditorBase : undefined}
+    />
+  );
+
+  return (
+    <FullScreenPanel
+      isOpen={open}
+      trackUnsavedChanges={step === "form"}
+      title={t("provider.addNewProvider")}
+      subtitle={
+        stackLayout
+          ? t("provider.formSubtitleStack", {
+              app: APP_DISPLAY_NAME[appId],
+              defaultValue: "{{app}}（聚合模式）",
+            })
+          : APP_DISPLAY_NAME[appId]
+      }
+      backLabel={
+        step === "form"
+          ? t("providerPreset.backToPick")
+          : t("provider.backToList")
+      }
+      onClose={handlePanelClose}
+      footer={footer}
+      contentClassName={
+        step === "pick" ? "flex h-full flex-col space-y-0 p-0" : "pt-4"
+      }
+    >
+      <PresetStepContext.Provider value={stepState}>
+        {step === "pick" && (
+          <div ref={setPickerHost} className="min-h-0 flex-1" />
+        )}
+        <div className={step === "pick" ? "hidden" : undefined}>
+          {waitingForClaudeBase ? (
+            <div className="py-12 text-center text-body text-fg-2">
+              {t("common.loading")}
+            </div>
+          ) : (
+            form
+          )}
+        </div>
+      </PresetStepContext.Provider>
+      {conflictDialog}
+    </FullScreenPanel>
+  );
+}

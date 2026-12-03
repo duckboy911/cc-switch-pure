@@ -1,575 +1,791 @@
-import { useEffect, useRef, useState } from "react";
-import { AlertCircle, FolderOpen, Plus, RefreshCw, X } from "lucide-react";
-
-import { AppLogo } from "@/components/AppLogo";
-
-import { DeleteProviderDialog } from "@/components/DeleteProviderDialog";
-import { ExportWarningDialog } from "@/components/ExportWarningDialog";
-import { ImportExportActions } from "@/components/ImportExportActions";
-import { ProviderCard } from "@/components/ProviderCard";
-import { ProviderFormModal } from "@/components/ProviderFormModal";
-import { targetAgentLabel } from "@/lib/agent";
 import {
-  exportProvidersToPath,
-  formatExportSuccessMessage,
-  formatImportSuccessMessage,
-  importProvidersFromPath,
-  selectExportFilePath,
-  selectImportFilePath,
-} from "@/lib/exportImport";
+  lazy,
+  Suspense,
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
+import { useTranslation } from "react-i18next";
+import { toast } from "@/lib/toast";
+import { invoke } from "@tauri-apps/api/core";
+import { useQueryClient } from "@tanstack/react-query";
+import { Folder, Plus, Search } from "lucide-react";
+import { getCurrentWindow } from "@tauri-apps/api/window";
+import type { Provider } from "@/types";
+import { providersQueryOptions, useProvidersQuery } from "@/lib/query/queries";
+import { useSettingsQuery } from "@/lib/query/settings";
+import { providersApi } from "@/lib/api/providers";
+import { settingsApi } from "@/lib/api/settings";
+import type { AppId, ProviderSwitchEvent } from "@/lib/api";
+import type { ProviderEditorSave } from "@/lib/api/providers";
+import { useProviderActions } from "@/hooks/useProviderActions";
+import { useProxyStatus } from "@/hooks/useProxyStatus";
+import { useTauriEvent } from "@/hooks/useTauriEvent";
+import { extractErrorMessage } from "@/utils/errorUtils";
+import { isTextEditableTarget } from "@/utils/domUtils";
+import { setZoom, stepZoom } from "@/lib/interfacePrefs";
+import { deepClone } from "@/utils/deepClone";
+import { isLinux, isMac, isWindows } from "@/lib/platform";
 import {
-  addProvider,
-  deleteProvider,
-  duplicateProvider,
-  formatInvokeError,
-  getTargetAgentSnapshot,
-  reapplyActiveProvider,
-  switchProvider,
-  updateProvider,
-} from "@/lib/ipc";
-import type {
-  CreateProviderInput,
-  Provider,
-  TargetAgent,
-  TargetAgentSnapshot,
-  UpdateProviderInput,
-} from "@/types/provider";
+  APP_STORAGE_KEY,
+  readStoredView,
+  storeView,
+  type SettingsSection,
+  type View,
+} from "@/lib/navigation";
+import { Sidebar } from "@/components/shell/Sidebar";
+import {
+  AppPageHeader,
+  WindowControlsContext,
+} from "@/components/shell/AppPageHeader";
+import { WindowControls } from "@/components/shell/WindowControls";
+import { APP_DISPLAY_NAME, AppGlyph } from "@/components/shell/AppGlyph";
+import { ConfirmDialog } from "@/components/ConfirmDialog";
+import { discardUnsavedChanges, hasUnsavedChanges } from "@/lib/unsavedChanges";
+import { SwitchModePanel } from "@/components/providers/mode/SwitchModePanel";
+import { proxyApi } from "@/lib/api/proxy";
+import type { AppMode, StartupAttachFailure } from "@/types/proxy";
+import { FirstRunNoticeDialog } from "@/components/FirstRunNoticeDialog";
+import { Button } from "@/components/ui/button";
+import { HoverTip } from "@/components/ui/hover-tip";
+import { EditProviderHost } from "@/components/providers/EditProviderHost";
+import { preloadOnIdle } from "@/lib/preloadOnIdle";
+import { useCreateEditProviderStore } from "@/components/providers/editProviderStore";
+import { APP_IDS } from "@/config/appSpecs";
 
-const TARGET_AGENT_TABS: ReadonlyArray<TargetAgent> = ["claude_code", "codex"];
+const loadAddProviderDialog = () =>
+  import("@/components/providers/AddProviderDialog");
+const AddProviderDialog = lazy(() =>
+  loadAddProviderDialog().then((m) => ({
+    default: m.AddProviderDialog,
+  })),
+);
+const SettingsPage = lazy(() =>
+  import("@/components/settings/SettingsPage").then((m) => ({
+    default: m.SettingsPage,
+  })),
+);
 
-const ACTIVE_DELETE_GUARD_MESSAGE =
-  "无法删除当前生效的 Provider，请先切换至其他 Provider 后再删除";
-
-export default function App() {
-  const [activeAgent, setActiveAgent] = useState<TargetAgent>("claude_code");
-  const [snapshot, setSnapshot] = useState<TargetAgentSnapshot | null>(null);
-  const [loading, setLoading] = useState(true);
-  const [errorMessage, setErrorMessage] = useState<string | null>(null);
-  const [noticeMessage, setNoticeMessage] = useState<string | null>(null);
-  const [switchingId, setSwitchingId] = useState<string | null>(null);
-  const [duplicatingId, setDuplicatingId] = useState<string | null>(null);
-  const [isRefreshing, setIsRefreshing] = useState(false);
-  const [isReapplying, setIsReapplying] = useState(false);
-
-  const [isFormModalOpen, setIsFormModalOpen] = useState(false);
-  const [editingProvider, setEditingProvider] = useState<Provider | null>(null);
-  const [isSubmitting, setIsSubmitting] = useState(false);
-  const [modalError, setModalError] = useState<string | null>(null);
-
-  const [deletingProvider, setDeletingProvider] = useState<Provider | null>(null);
-  const [isDeleting, setIsDeleting] = useState(false);
-  const [deleteError, setDeleteError] = useState<string | null>(null);
-
-  const [isExportDialogOpen, setIsExportDialogOpen] = useState(false);
-  const [isExporting, setIsExporting] = useState(false);
-  const [isImporting, setIsImporting] = useState(false);
-
-  const activeAgentRef = useRef<TargetAgent>(activeAgent);
-  activeAgentRef.current = activeAgent;
-
-  useEffect(() => {
-    let cancelled = false;
-    setLoading(true);
-    setErrorMessage(null);
-    setNoticeMessage(null);
-
-    getTargetAgentSnapshot(activeAgent)
-      .then((next) => {
-        if (!cancelled) {
-          setSnapshot(next);
-        }
-      })
-      .catch((err) => {
-        if (!cancelled) {
-          setErrorMessage(formatInvokeError(err));
-          setSnapshot(null);
-        }
-      })
-      .finally(() => {
-        if (!cancelled) {
-          setLoading(false);
-        }
-      });
-
-    return () => {
-      cancelled = true;
-    };
-  }, [activeAgent]);
-
-  const handleSelectAgent = (nextAgent: TargetAgent) => {
-    if (nextAgent === activeAgent) {
-      return;
-    }
-    activeAgentRef.current = nextAgent;
-    setIsFormModalOpen(false);
-    setEditingProvider(null);
-    setModalError(null);
-    setDeletingProvider(null);
-    setDeleteError(null);
-    setIsExportDialogOpen(false);
-    setSwitchingId(null);
-    setDuplicatingId(null);
-    setIsRefreshing(false);
-    setIsReapplying(false);
-    setActiveAgent(nextAgent);
-  };
-
-  const handleRefreshSnapshot = async () => {
-    const requestedAgent = activeAgent;
-    setIsRefreshing(true);
-    setErrorMessage(null);
-    try {
-      const next = await getTargetAgentSnapshot(requestedAgent);
-      if (activeAgentRef.current === requestedAgent) {
-        setSnapshot(next);
-      }
-    } catch (err) {
-      if (activeAgentRef.current === requestedAgent) {
-        setErrorMessage(formatInvokeError(err));
-      }
-    } finally {
-      if (activeAgentRef.current === requestedAgent) {
-        setIsRefreshing(false);
-      }
-    }
-  };
-
-  const handleReapplyActiveProvider = async () => {
-    const requestedAgent = activeAgent;
-    const activeName = snapshot?.providers.find(
-      (item) => item.id === snapshot.active_provider_id,
-    )?.name;
-    setIsReapplying(true);
-    setErrorMessage(null);
-    setNoticeMessage(null);
-    try {
-      const updated = await reapplyActiveProvider(requestedAgent);
-      if (updated.target_agent === activeAgentRef.current) {
-        setSnapshot(updated);
-        setNoticeMessage(
-          activeName
-            ? `已重新应用「${activeName}」的核心连接字段`
-            : "已重新应用当前生效 Provider 的核心连接字段",
-        );
-      }
-    } catch (err) {
-      if (activeAgentRef.current === requestedAgent) {
-        setErrorMessage(formatInvokeError(err));
-      }
-    } finally {
-      if (activeAgentRef.current === requestedAgent) {
-        setIsReapplying(false);
-      }
-    }
-  };
-
-  const handleOpenAddModal = () => {
-    setEditingProvider(null);
-    setModalError(null);
-    setIsFormModalOpen(true);
-  };
-
-  const handleOpenEditModal = (provider: Provider) => {
-    setEditingProvider(provider);
-    setModalError(null);
-    setIsFormModalOpen(true);
-  };
-
-  const handleCloseFormModal = () => {
-    setIsFormModalOpen(false);
-    setEditingProvider(null);
-    setModalError(null);
-  };
-
-  const handleCreateProvider = async (input: CreateProviderInput) => {
-    const requestedAgent = input.spec.target_agent;
-    setIsSubmitting(true);
-    setModalError(null);
-    try {
-      const updated = await addProvider(input);
-      if (updated.target_agent === activeAgentRef.current) {
-        setSnapshot(updated);
-        setIsFormModalOpen(false);
-        setEditingProvider(null);
-        setErrorMessage(null);
-        setNoticeMessage(`已保存 Provider「${input.name}」`);
-      }
-    } catch (err) {
-      if (activeAgentRef.current === requestedAgent) {
-        setModalError(formatInvokeError(err));
-      }
-      throw err;
-    } finally {
-      setIsSubmitting(false);
-    }
-  };
-
-  const handleUpdateProvider = async (input: UpdateProviderInput) => {
-    const requestedAgent = input.spec.target_agent;
-    const wasActive = snapshot?.active_provider_id === input.id;
-    setIsSubmitting(true);
-    setModalError(null);
-    try {
-      const updated = await updateProvider(input);
-      if (updated.target_agent === activeAgentRef.current) {
-        setSnapshot(updated);
-        setIsFormModalOpen(false);
-        setEditingProvider(null);
-        setErrorMessage(null);
-        setNoticeMessage(
-          wasActive
-            ? `已更新当前生效 Provider「${input.name}」并重新写入实时配置`
-            : `已更新 Provider「${input.name}」`,
-        );
-      }
-    } catch (err) {
-      if (activeAgentRef.current === requestedAgent) {
-        setModalError(formatInvokeError(err));
-      }
-      throw err;
-    } finally {
-      setIsSubmitting(false);
-    }
-  };
-
-  const handleDuplicateProvider = async (provider: Provider) => {
-    const targetAgent = provider.spec.target_agent;
-    const previousIds = new Set(snapshot?.providers.map((item) => item.id) ?? []);
-    setDuplicatingId(provider.id);
-    setErrorMessage(null);
-    setNoticeMessage(null);
-    try {
-      const updated = await duplicateProvider(targetAgent, provider.id);
-      const created = updated.providers.find((item) => !previousIds.has(item.id));
-      if (updated.target_agent === activeAgentRef.current) {
-        setSnapshot(updated);
-        setNoticeMessage(`已复制 Provider「${created?.name ?? provider.name}」`);
-      }
-    } catch (err) {
-      if (activeAgentRef.current === targetAgent) {
-        setErrorMessage(formatInvokeError(err));
-      }
-    } finally {
-      if (activeAgentRef.current === targetAgent) {
-        setDuplicatingId(null);
-      }
-    }
-  };
-
-  const handleRequestDeleteProvider = (provider: Provider) => {
-    if (snapshot?.active_provider_id === provider.id) {
-      setNoticeMessage(null);
-      setErrorMessage(ACTIVE_DELETE_GUARD_MESSAGE);
-      return;
-    }
-    setDeleteError(null);
-    setDeletingProvider(provider);
-  };
-
-  const handleConfirmDeleteProvider = async (provider: Provider) => {
-    const targetAgent = provider.spec.target_agent;
-    setIsDeleting(true);
-    setDeleteError(null);
-    try {
-      const updated = await deleteProvider(targetAgent, provider.id);
-      if (updated.target_agent === activeAgentRef.current) {
-        setSnapshot(updated);
-        setDeletingProvider(null);
-        setErrorMessage(null);
-        setNoticeMessage(`已删除 Provider「${provider.name}」`);
-      }
-    } catch (err) {
-      if (activeAgentRef.current === targetAgent) {
-        setDeleteError(formatInvokeError(err));
-      }
-    } finally {
-      setIsDeleting(false);
-    }
-  };
-
-  const handleSwitchProvider = async (provider: Provider) => {
-    const targetAgent = provider.spec.target_agent;
-    setSwitchingId(provider.id);
-    setErrorMessage(null);
-    setNoticeMessage(null);
-    try {
-      const updated = await switchProvider(targetAgent, provider.id);
-      if (updated.target_agent === activeAgentRef.current) {
-        setSnapshot(updated);
-        setNoticeMessage(`已切换至「${provider.name}」`);
-      }
-    } catch (err) {
-      if (activeAgentRef.current === targetAgent) {
-        setErrorMessage(formatInvokeError(err));
-      }
-    } finally {
-      if (activeAgentRef.current === targetAgent) {
-        setSwitchingId(null);
-      }
-    }
-  };
-
-  const handleRequestExport = () => {
-    setIsExportDialogOpen(true);
-  };
-
-  const handleConfirmExport = async () => {
-    if (isExporting || isImporting) {
-      return;
-    }
-    setIsExporting(true);
-    try {
-      const selectedPath = await selectExportFilePath();
-      if (!selectedPath) {
-        setIsExportDialogOpen(false);
-        return;
-      }
-      const result = await exportProvidersToPath(selectedPath);
-      setIsExportDialogOpen(false);
-      setErrorMessage(null);
-      setNoticeMessage(formatExportSuccessMessage(result));
-    } catch (err) {
-      setIsExportDialogOpen(false);
-      setNoticeMessage(null);
-      setErrorMessage(formatInvokeError(err));
-    } finally {
-      setIsExporting(false);
-    }
-  };
-
-  const handleRequestImport = async () => {
-    if (isExporting || isImporting) {
-      return;
-    }
-    setIsImporting(true);
-    const agentAtStart = activeAgent;
-    try {
-      const selectedPath = await selectImportFilePath();
-      if (!selectedPath) {
-        return;
-      }
-      setErrorMessage(null);
-      setNoticeMessage(null);
-      const result = await importProvidersFromPath(selectedPath);
-      if (result.imported_count > 0) {
-        const refreshed = await getTargetAgentSnapshot(agentAtStart);
-        if (activeAgentRef.current === agentAtStart && refreshed.target_agent === agentAtStart) {
-          setSnapshot(refreshed);
-        }
-      }
-      setNoticeMessage(formatImportSuccessMessage(result));
-    } catch (err) {
-      setNoticeMessage(null);
-      setErrorMessage(formatInvokeError(err));
-    } finally {
-      setIsImporting(false);
-    }
-  };
-
-  const isEditingActive =
-    editingProvider !== null && snapshot?.active_provider_id === editingProvider.id;
-  const activeAgentLabel = targetAgentLabel(activeAgent);
-  const emptyDescription =
-    activeAgent === "claude_code"
-      ? "添加一个第三方中转或官方 API Key Provider，即可一键安全切换连接配置，不影响 hooks、MCP 和插件设置。"
-      : "添加一个第三方中转或官方 API Key Provider，即可一键安全切换 config.toml 与 auth.json 中的核心连接字段，保留注释与其余配置。";
-
+function PageLoading() {
+  const { t } = useTranslation();
   return (
-    <div className="min-h-screen bg-slate-50 text-slate-900 dark:bg-slate-950 dark:text-slate-100">
-      <header className="border-b border-slate-200 bg-white/90 backdrop-blur-sm dark:border-slate-800 dark:bg-slate-900/90">
-        <div className="mx-auto flex max-w-4xl flex-wrap items-center justify-between gap-3 px-6 py-4">
-          <div className="flex items-center gap-3">
-            <AppLogo className="h-9 w-9 shrink-0 drop-shadow-sm" />
-            <div>
-              <h1 className="text-base font-semibold tracking-tight text-slate-900 dark:text-slate-100">
-                CC Switch Pure
-              </h1>
-              <p className="text-xs text-slate-500 dark:text-slate-400">极简离线配置切换器</p>
-            </div>
-          </div>
-
-          <nav
-            role="tablist"
-            aria-label="目标代理切换"
-            className="flex items-center gap-1 rounded-lg bg-slate-100 p-1 dark:bg-slate-800"
-          >
-            {TARGET_AGENT_TABS.map((agentId) => {
-              const selected = activeAgent === agentId;
-              return (
-                <button
-                  key={agentId}
-                  type="button"
-                  role="tab"
-                  aria-selected={selected}
-                  onClick={() => handleSelectAgent(agentId)}
-                  className={`rounded-md px-3.5 py-1.5 text-sm font-medium transition ${
-                    selected
-                      ? "bg-white text-slate-900 shadow-sm dark:bg-slate-950 dark:text-slate-100"
-                      : "text-slate-600 hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-100"
-                  }`}
-                >
-                  {targetAgentLabel(agentId)}
-                </button>
-              );
-            })}
-          </nav>
-
-          <div className="flex items-center gap-2">
-            <ImportExportActions
-              isExporting={isExporting}
-              isImporting={isImporting}
-              onRequestImport={() => void handleRequestImport()}
-              onRequestExport={handleRequestExport}
-            />
-            <button
-              type="button"
-              onClick={handleOpenAddModal}
-              className="inline-flex items-center gap-1.5 rounded-lg bg-indigo-600 px-3.5 py-2 text-sm font-medium text-white shadow-sm transition hover:bg-indigo-500"
-            >
-              <Plus className="h-4 w-4" aria-hidden="true" />
-              添加 Provider
-            </button>
-          </div>
-        </div>
-      </header>
-
-      <main className="mx-auto max-w-4xl space-y-4 px-6 py-6">
-        {snapshot && (
-          <div className="flex items-center justify-between gap-3 rounded-lg border border-slate-200 bg-white px-3.5 py-2 text-xs text-slate-600 dark:border-slate-800 dark:bg-slate-900 dark:text-slate-400">
-            <div className="flex min-w-0 items-center gap-2">
-              <FolderOpen className="h-4 w-4 shrink-0 text-slate-400" aria-hidden="true" />
-              <span className="shrink-0">实时配置：</span>
-              <span className="truncate font-mono text-slate-800 dark:text-slate-200">
-                {snapshot.live_config_path}
-              </span>
-            </div>
-            <button
-              type="button"
-              disabled={isRefreshing || loading}
-              onClick={() => void handleRefreshSnapshot()}
-              className="inline-flex shrink-0 items-center gap-1 rounded-md border border-slate-200 bg-slate-50 px-2.5 py-1 text-xs font-medium text-slate-700 transition hover:bg-slate-100 disabled:cursor-not-allowed disabled:opacity-50 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200 dark:hover:bg-slate-700"
-            >
-              <RefreshCw
-                className={`h-3.5 w-3.5 ${isRefreshing ? "animate-spin" : ""}`}
-                aria-hidden="true"
-              />
-              {isRefreshing ? "刷新中..." : "刷新状态"}
-            </button>
-          </div>
-        )}
-
-        {errorMessage && (
-          <div
-            role="alert"
-            className="flex items-start justify-between gap-3 rounded-xl border border-rose-200 bg-rose-50 px-4 py-3 text-sm text-rose-700 dark:border-rose-900 dark:bg-rose-950/50 dark:text-rose-300"
-          >
-            <div className="flex items-start gap-2.5">
-              <AlertCircle className="mt-0.5 h-4 w-4 shrink-0" aria-hidden="true" />
-              <span>{errorMessage}</span>
-            </div>
-            <button
-              type="button"
-              aria-label="关闭错误提示"
-              onClick={() => setErrorMessage(null)}
-              className="rounded p-0.5 hover:bg-rose-100 dark:hover:bg-rose-900/50"
-            >
-              <X className="h-4 w-4" aria-hidden="true" />
-            </button>
-          </div>
-        )}
-
-        {noticeMessage && (
-          <div
-            role="status"
-            className="flex items-center justify-between gap-3 rounded-xl border border-emerald-200 bg-emerald-50 px-4 py-2.5 text-sm text-emerald-700 dark:border-emerald-900 dark:bg-emerald-950/40 dark:text-emerald-300"
-          >
-            <span>{noticeMessage}</span>
-            <button
-              type="button"
-              aria-label="关闭通知"
-              onClick={() => setNoticeMessage(null)}
-              className="rounded p-0.5 hover:bg-emerald-100 dark:hover:bg-emerald-900/50"
-            >
-              <X className="h-4 w-4" aria-hidden="true" />
-            </button>
-          </div>
-        )}
-
-        {loading ? (
-          <div className="rounded-xl border border-slate-200 bg-white p-10 text-center text-sm text-slate-500 dark:border-slate-800 dark:bg-slate-900 dark:text-slate-400">
-            正在加载配置...
-          </div>
-        ) : snapshot && snapshot.providers.length === 0 ? (
-          <section className="rounded-2xl border border-dashed border-slate-300 bg-white px-6 py-12 text-center dark:border-slate-700 dark:bg-slate-900">
-            <h2 className="text-base font-semibold text-slate-900 dark:text-slate-100">
-              尚未添加 {activeAgentLabel} Provider
-            </h2>
-            <p className="mx-auto mt-2 max-w-md text-sm text-slate-500 dark:text-slate-400">
-              {emptyDescription}
-            </p>
-            <button
-              type="button"
-              onClick={handleOpenAddModal}
-              className="mt-5 inline-flex items-center gap-1.5 rounded-lg bg-indigo-600 px-4 py-2 text-sm font-medium text-white shadow-sm transition hover:bg-indigo-500"
-            >
-              <Plus className="h-4 w-4" aria-hidden="true" />
-              添加第一个 Provider
-            </button>
-          </section>
-        ) : (
-          <section aria-label="Provider 列表" className="space-y-3">
-            {snapshot?.providers.map((provider) => {
-              const isActive = provider.id === snapshot.active_provider_id;
-              return (
-                <ProviderCard
-                  key={provider.id}
-                  provider={provider}
-                  isActive={isActive}
-                  configDrift={isActive ? snapshot.config_drift : null}
-                  isSwitching={switchingId === provider.id}
-                  isDuplicating={duplicatingId === provider.id}
-                  isReapplying={isReapplying}
-                  onSwitch={handleSwitchProvider}
-                  onReapply={() => void handleReapplyActiveProvider()}
-                  onEdit={handleOpenEditModal}
-                  onDuplicate={handleDuplicateProvider}
-                  onDeleteRequest={handleRequestDeleteProvider}
-                />
-              );
-            })}
-          </section>
-        )}
-      </main>
-
-      <ProviderFormModal
-        isOpen={isFormModalOpen}
-        targetAgent={activeAgent}
-        editingProvider={editingProvider}
-        isEditingActive={isEditingActive}
-        isSubmitting={isSubmitting}
-        submitError={modalError}
-        onClose={handleCloseFormModal}
-        onCreate={handleCreateProvider}
-        onUpdate={handleUpdateProvider}
-      />
-
-      <DeleteProviderDialog
-        provider={deletingProvider}
-        isDeleting={isDeleting}
-        deleteError={deleteError}
-        onCancel={() => {
-          setDeletingProvider(null);
-          setDeleteError(null);
-        }}
-        onConfirm={handleConfirmDeleteProvider}
-      />
-
-      <ExportWarningDialog
-        isOpen={isExportDialogOpen}
-        isExporting={isExporting}
-        onCancel={() => setIsExportDialogOpen(false)}
-        onConfirm={handleConfirmExport}
-      />
+    <div
+      role="status"
+      className="flex flex-1 items-center justify-center text-sm text-fg-2"
+    >
+      {t("common.loading")}
     </div>
   );
 }
+
+const getInitialApp = (): AppId => {
+  const saved = localStorage.getItem(APP_STORAGE_KEY) as AppId | null;
+  if (saved && APP_IDS.includes(saved)) {
+    return saved;
+  }
+  return "claude";
+};
+
+function App() {
+  const { t } = useTranslation();
+  const queryClient = useQueryClient();
+
+  const [activeApp, setActiveApp] = useState<AppId>(getInitialApp);
+  const [currentView, setCurrentView] = useState<View>(readStoredView);
+  const [settingsSection, setSettingsSection] =
+    useState<SettingsSection>("general");
+  const [appConfigScrollTarget, setAppConfigScrollTarget] = useState<AppId>();
+  const settingsReturnViewRef = useRef<View>("providers");
+  const [isAddOpen, setIsAddOpen] = useState(false);
+  const [hasOpenedAdd, setHasOpenedAdd] = useState(false);
+  useEffect(() => {
+    if (isAddOpen) setHasOpenedAdd(true);
+  }, [isAddOpen]);
+
+  const [providerSearchOpen, setProviderSearchOpen] = useState(false);
+  const [connectionStatusSlot, setConnectionStatusSlot] =
+    useState<HTMLDivElement | null>(null);
+  useEffect(() => {
+    setProviderSearchOpen(false);
+  }, [activeApp, currentView]);
+
+  const [providerModeView, setProviderModeView] = useState<{
+    app: AppId;
+    view: AppMode;
+  } | null>(null);
+  const [formModeView, setFormModeView] = useState<AppMode>();
+  const handleProviderModeViewChange = useCallback(
+    (app: AppId, view: AppMode) => setProviderModeView({ app, view }),
+    [],
+  );
+
+  useEffect(() => {
+    storeView(currentView);
+  }, [currentView]);
+
+  const { data: settingsData } = useSettingsQuery();
+  const useAppWindowControls =
+    isWindows() || (isLinux() && (settingsData?.useAppWindowControls ?? false));
+
+  // Prefetch the sibling app's provider list on startup
+  const providersPrefetchedRef = useRef(false);
+  useEffect(() => {
+    if (!settingsData || providersPrefetchedRef.current) return;
+    providersPrefetchedRef.current = true;
+    for (const app of APP_IDS) {
+      if (app !== activeApp) {
+        void queryClient.prefetchQuery(providersQueryOptions(app));
+      }
+    }
+  }, [settingsData, activeApp, queryClient]);
+
+  // Surface startup proxy attach failures once
+  const [startupFailures, setStartupFailures] = useState<
+    StartupAttachFailure[]
+  >([]);
+  useEffect(() => {
+    proxyApi
+      .takeStartupAttachFailures()
+      .then((failures) => {
+        if (failures?.length) setStartupFailures(failures);
+      })
+      .catch(() => undefined);
+  }, []);
+
+  const editProviderStore = useCreateEditProviderStore();
+  useEffect(() => preloadOnIdle(loadAddProviderDialog), []);
+  const [deleteTarget, setDeleteTarget] = useState<Provider | null>(null);
+
+  const mainScrollRef = useRef<HTMLElement>(null);
+  const providerScrollContainerRef = useRef<HTMLDivElement>(null);
+
+  useLayoutEffect(() => {
+    if (currentView !== "providers") return;
+    for (const container of [
+      mainScrollRef.current,
+      providerScrollContainerRef.current,
+    ]) {
+      if (container) {
+        container.scrollTop = 0;
+        container.scrollLeft = 0;
+      }
+    }
+  }, [activeApp, currentView]);
+
+  const { isRunning: isProxyRunning, takeoverStatus } = useProxyStatus();
+  const currentModeView =
+    providerModeView?.app === activeApp ? providerModeView.view : undefined;
+  const openAddProvider = (modeView: AppMode | undefined) => {
+    setFormModeView(modeView);
+    setIsAddOpen(true);
+  };
+  const isCurrentAppTakeoverActive = takeoverStatus?.[activeApp] || false;
+
+  const { data, isLoading, refetch } = useProvidersQuery(activeApp, {
+    isProxyRunning,
+  });
+  const providers = useMemo(() => data?.providers ?? {}, [data]);
+  const currentProviderId = data?.currentProviderId ?? "";
+  const { addProvider, updateProvider, switchProvider, deleteProvider } =
+    useProviderActions(activeApp, isProxyRunning && isCurrentAppTakeoverActive);
+
+  useEffect(() => {
+    let unsubscribe: (() => void) | undefined;
+    let active = true;
+
+    const setupListener = async () => {
+      try {
+        const off = await providersApi.onSwitched(
+          async (event: ProviderSwitchEvent) => {
+            await queryClient.invalidateQueries({
+              queryKey: ["providers", event.appType],
+            });
+          },
+        );
+        if (!active) {
+          off();
+          return;
+        }
+        unsubscribe = off;
+      } catch (error) {
+        console.error("[App] Failed to subscribe provider switch event", error);
+      }
+    };
+
+    void setupListener();
+    return () => {
+      active = false;
+      unsubscribe?.();
+    };
+  }, [queryClient]);
+
+  useTauriEvent<{ appType: string; providerName: string }>(
+    "proxy-official-warning",
+    (payload) => {
+      toast.warning(
+        t("notifications.proxyOfficialWarning", {
+          name: payload.providerName,
+          defaultValue: `当前供应商 ${payload.providerName} 是官方供应商，建议切换到第三方供应商后再使用代理接管`,
+        }),
+        { duration: 8000 },
+      );
+    },
+  );
+
+  useTauriEvent<{ appType: AppId; origin: string }>(
+    "proxy-loopback-hijacked",
+    (payload) => {
+      const app = APP_DISPLAY_NAME[payload.appType] ?? payload.appType;
+      toast.warning(
+        t("notifications.proxyLoopbackHijacked", {
+          app,
+          origin: payload.origin,
+        }),
+        { duration: 15000 },
+      );
+    },
+  );
+
+  useEffect(() => {
+    if (!settingsData) return;
+    const syncWindowDecorations = async () => {
+      try {
+        await getCurrentWindow().setDecorations(!useAppWindowControls);
+      } catch (error) {
+        console.error("[App] Failed to update window decorations", error);
+      }
+    };
+    void syncWindowDecorations();
+  }, [useAppWindowControls, settingsData]);
+
+  useEffect(() => {
+    if (!isLinux() || !useAppWindowControls) return;
+
+    const win = getCurrentWindow();
+    let active = true;
+    let revision = 0;
+    let canResize = false;
+    let nativeScale = 1;
+    const unlisteners: (() => void)[] = [];
+    let cursor:
+      | {
+          target: HTMLElement | SVGElement;
+          value: string;
+          priority: string;
+          applied: string;
+        }
+      | undefined;
+    const restoreCursor = () => {
+      if (
+        cursor &&
+        cursor.target.style.cursor === cursor.applied &&
+        cursor.target.style.getPropertyPriority("cursor") === "important"
+      ) {
+        cursor.target.style.setProperty(
+          "cursor",
+          cursor.value,
+          cursor.priority,
+        );
+      }
+      cursor = undefined;
+    };
+    const refresh = async () => {
+      const current = ++revision;
+      canResize = false;
+      restoreCursor();
+      try {
+        const [maximized, fullscreen, resizable, scale] = await Promise.all([
+          win.isMaximized(),
+          win.isFullscreen(),
+          win.isResizable(),
+          win.scaleFactor(),
+        ]);
+        if (active && current === revision) {
+          canResize = resizable && !maximized && !fullscreen;
+          nativeScale = scale;
+        }
+      } catch (error) {
+        console.error("[App] Failed to read window resize state", error);
+      }
+    };
+    const edgeCursor = ({ clientX: x, clientY: y }: MouseEvent) => {
+      if (
+        !canResize ||
+        x < 0 ||
+        y < 0 ||
+        x >= window.innerWidth ||
+        y >= window.innerHeight
+      ) {
+        return "";
+      }
+      const inset = (5 * nativeScale * nativeScale) / window.devicePixelRatio;
+      const horizontal =
+        x < inset ? -1 : x >= window.innerWidth - inset ? 1 : 0;
+      const vertical = y < inset ? -1 : y >= window.innerHeight - inset ? 1 : 0;
+      if (horizontal && vertical) {
+        return horizontal === vertical ? "nwse-resize" : "nesw-resize";
+      }
+      return horizontal ? "ew-resize" : vertical ? "ns-resize" : "";
+    };
+    const onMouseMove = (event: MouseEvent) => {
+      const value = edgeCursor(event);
+      const target = event.target;
+      if (
+        !value ||
+        !(target instanceof HTMLElement || target instanceof SVGElement)
+      ) {
+        restoreCursor();
+        return;
+      }
+      if (cursor?.target !== target) {
+        restoreCursor();
+        cursor = {
+          target,
+          value: target.style.cursor,
+          priority: target.style.getPropertyPriority("cursor"),
+          applied: "",
+        };
+      }
+      if (cursor.applied !== value) {
+        cursor.applied = value;
+        target.style.setProperty("cursor", value, "important");
+      }
+    };
+    const onMouseDown = (event: MouseEvent) => {
+      if (!(event.target instanceof Element)) return;
+      const drag = event.target.getAttribute("data-tauri-drag-region");
+      if (
+        event.button === 0 &&
+        drag !== null &&
+        drag !== "false" &&
+        edgeCursor(event)
+      ) {
+        event.stopPropagation();
+      }
+    };
+
+    document.addEventListener("mousemove", onMouseMove, true);
+    document.addEventListener("mousedown", onMouseDown, true);
+    document.documentElement.addEventListener("mouseleave", restoreCursor);
+    window.addEventListener("blur", restoreCursor);
+    for (const listener of [
+      win.onResized(refresh),
+      win.onScaleChanged(refresh),
+    ]) {
+      void listener
+        .then((unlisten) => {
+          if (active) unlisteners.push(unlisten);
+          else unlisten();
+        })
+        .catch((error) =>
+          console.error("[App] Failed to listen for window resize", error),
+        );
+    }
+    void refresh();
+    return () => {
+      active = false;
+      unlisteners.forEach((unlisten) => unlisten());
+      document.removeEventListener("mousemove", onMouseMove, true);
+      document.removeEventListener("mousedown", onMouseDown, true);
+      document.documentElement.removeEventListener("mouseleave", restoreCursor);
+      window.removeEventListener("blur", restoreCursor);
+      restoreCursor();
+    };
+  }, [useAppWindowControls]);
+
+  useEffect(() => {
+    const checkMigration = async () => {
+      try {
+        const migrated = await invoke<boolean>("get_migration_result");
+        if (migrated) {
+          toast.success(
+            t("migration.success", { defaultValue: "配置迁移成功" }),
+            { closeButton: true },
+          );
+        }
+      } catch (error) {
+        console.error("[App] Failed to check migration result:", error);
+      }
+    };
+    void checkMigration();
+  }, [t]);
+
+  const currentViewRef = useRef(currentView);
+  useEffect(() => {
+    currentViewRef.current = currentView;
+  }, [currentView]);
+
+  const closeProviderPanels = () => {
+    setIsAddOpen(false);
+    editProviderStore.close();
+  };
+
+  const [pendingLeave, setPendingLeave] = useState<(() => void) | null>(null);
+  const confirmLeave = (proceed: () => void) => {
+    if (!hasUnsavedChanges()) return false;
+    setPendingLeave(() => proceed);
+    return true;
+  };
+
+  const openSettings = (
+    section: SettingsSection = "general",
+    appConfigTarget?: AppId,
+  ) => {
+    if (confirmLeave(() => openSettings(section, appConfigTarget))) return;
+    closeProviderPanels();
+    if (currentViewRef.current !== "settings") {
+      settingsReturnViewRef.current = currentViewRef.current;
+    }
+    setSettingsSection(section);
+    setAppConfigScrollTarget(appConfigTarget);
+    setCurrentView("settings");
+  };
+
+  const exitSettings = () => {
+    setCurrentView(settingsReturnViewRef.current);
+  };
+
+  const selectApp = (app: AppId) => {
+    if (confirmLeave(() => selectApp(app))) return;
+    closeProviderPanels();
+    setActiveApp(app);
+    localStorage.setItem(APP_STORAGE_KEY, app);
+    setCurrentView("providers");
+  };
+
+  const openSettingsRef = useRef(openSettings);
+  openSettingsRef.current = openSettings;
+
+  useEffect(() => {
+    const handleKeyDown = (event: KeyboardEvent) => {
+      const mod = event.metaKey || event.ctrlKey;
+      if (mod && event.key === ",") {
+        event.preventDefault();
+        openSettingsRef.current("general");
+        return;
+      }
+      if (mod && !event.altKey) {
+        if (event.key === "=" || event.key === "+") {
+          event.preventDefault();
+          stepZoom(1);
+          return;
+        }
+        if (event.key === "-") {
+          event.preventDefault();
+          stepZoom(-1);
+          return;
+        }
+        if (event.key === "0") {
+          event.preventDefault();
+          setZoom(1);
+          return;
+        }
+      }
+
+      if (event.key !== "Escape" || event.defaultPrevented) return;
+      if (document.body.style.overflow === "hidden") return;
+      if (isTextEditableTarget(event.target)) return;
+
+      if (currentViewRef.current === "settings") {
+        event.preventDefault();
+        setCurrentView(settingsReturnViewRef.current);
+      }
+    };
+
+    window.addEventListener("keydown", handleKeyDown);
+    return () => {
+      window.removeEventListener("keydown", handleKeyDown);
+    };
+  }, []);
+
+  const handleOpenWebsite = async (url: string) => {
+    try {
+      await settingsApi.openExternal(url);
+    } catch (error) {
+      const detail =
+        extractErrorMessage(error) ||
+        t("notifications.openLinkFailed", {
+          defaultValue: "链接打开失败",
+        });
+      toast.error(detail);
+    }
+  };
+
+  const handleEditProvider = async ({
+    provider,
+    originalId,
+    editorSave,
+  }: {
+    provider: Provider;
+    originalId?: string;
+    editorSave?: ProviderEditorSave;
+  }) => {
+    await updateProvider(provider, originalId, editorSave);
+  };
+
+  const handleConfirmDelete = async () => {
+    if (!deleteTarget) return;
+    try {
+      await deleteProvider(deleteTarget.id);
+    } catch {
+      // handled by mutation
+    }
+    setDeleteTarget(null);
+  };
+
+  const handleDuplicateProvider = async (provider: Provider) => {
+    const newSortIndex =
+      provider.sortIndex !== undefined ? provider.sortIndex + 1 : undefined;
+
+    const duplicatedProvider: Omit<Provider, "id" | "createdAt"> = {
+      name: `${provider.name} copy`,
+      settingsConfig: deepClone(provider.settingsConfig),
+      websiteUrl: provider.websiteUrl,
+      category: provider.category,
+      sortIndex: newSortIndex,
+      meta: provider.meta ? deepClone(provider.meta) : undefined,
+      icon: provider.icon,
+      iconColor: provider.iconColor,
+    };
+
+    if (provider.sortIndex !== undefined) {
+      const updates = Object.values(providers)
+        .filter(
+          (p) =>
+            p.sortIndex !== undefined &&
+            p.sortIndex >= newSortIndex! &&
+            p.id !== provider.id,
+        )
+        .map((p) => ({
+          id: p.id,
+          sortIndex: p.sortIndex! + 1,
+        }));
+
+      if (updates.length > 0) {
+        try {
+          await providersApi.updateSortOrder(updates, activeApp);
+        } catch (error) {
+          console.error("[App] Failed to update sort order", error);
+          toast.error(
+            t("provider.sortUpdateFailed", {
+              defaultValue: "排序更新失败",
+            }),
+          );
+          return;
+        }
+      }
+    }
+
+    await addProvider(duplicatedProvider);
+  };
+
+  const handleImportSuccess = async () => {
+    try {
+      await queryClient.invalidateQueries({
+        queryKey: ["providers"],
+        refetchType: "all",
+      });
+      await queryClient.refetchQueries({
+        queryKey: ["providers"],
+        type: "all",
+      });
+    } catch (error) {
+      console.error("[App] Failed to refresh providers after import", error);
+      await refetch();
+    }
+  };
+
+  const listCallbacks = {
+    onEdit: (provider: Provider) =>
+      editProviderStore.open(provider, currentModeView),
+    onDelete: (provider: Provider) => setDeleteTarget(provider),
+    onDuplicate: handleDuplicateProvider,
+    onOpenWebsite: handleOpenWebsite,
+    onCreate: () => openAddProvider(currentModeView),
+    searchOpen: providerSearchOpen,
+    onSearchOpenChange: setProviderSearchOpen,
+  };
+
+  const startupFailure = startupFailures.find(
+    (failure) => failure.appType === activeApp,
+  );
+
+  const renderContent = () => {
+    if (currentView === "settings") {
+      return (
+        <SettingsPage
+          section={settingsSection}
+          appConfigScrollTarget={appConfigScrollTarget}
+          onImportSuccess={handleImportSuccess}
+          onOpenApp={selectApp}
+        />
+      );
+    }
+
+    return (
+      <>
+        <AppPageHeader
+          variant="app"
+          icon={<AppGlyph app={activeApp} size={20} badgeClassName="bg-app" />}
+          title={APP_DISPLAY_NAME[activeApp]}
+          truncateTitle
+          titleExtra={
+            <div
+              ref={setConnectionStatusSlot}
+              className="ms-2 flex min-w-0 max-w-[280px] items-center"
+            />
+          }
+          actions={
+            <>
+              {(settingsData?.showProviderSearch ?? true) && (
+                <HoverTip
+                  content={t("provider.searchButtonTip", {
+                    shortcut: isMac() ? "⌘F" : "Ctrl+F",
+                  })}
+                >
+                  <Button
+                    variant="quiet"
+                    size="icon-compact"
+                    className="h-8 w-8"
+                    aria-label={t("provider.searchAriaLabel")}
+                    aria-pressed={providerSearchOpen}
+                    onClick={() => setProviderSearchOpen((open) => !open)}
+                  >
+                    <Search className="h-4 w-4" />
+                  </Button>
+                </HoverTip>
+              )}
+              <HoverTip content={t("appPage.configDirectory")}>
+                <Button
+                  variant="quiet"
+                  size="icon-compact"
+                  className="h-8 w-8"
+                  aria-label={t("appPage.configDirectory")}
+                  onClick={() => openSettings("appConfig", activeApp)}
+                >
+                  <Folder className="h-4 w-4" />
+                </Button>
+              </HoverTip>
+              <Button
+                variant="solid"
+                size="regular"
+                onClick={() => openAddProvider(currentModeView)}
+              >
+                <Plus className="h-4 w-4" />
+                {t("provider.addProvider")}
+              </Button>
+            </>
+          }
+        />
+        <SwitchModePanel
+          key={activeApp}
+          app={activeApp}
+          statusSlot={connectionStatusSlot}
+          providers={providers}
+          currentProviderId={currentProviderId}
+          isLoading={isLoading}
+          scrollRef={providerScrollContainerRef}
+          onSwitch={switchProvider}
+          onOpenRoutingSettings={() => openSettings("routing")}
+          onViewChange={handleProviderModeViewChange}
+          startupFailure={startupFailure}
+          onDismissStartupFailure={() =>
+            setStartupFailures((list) =>
+              list.filter((failure) => failure.appType !== activeApp),
+            )
+          }
+          {...listCallbacks}
+        />
+      </>
+    );
+  };
+
+  return (
+    <WindowControlsContext.Provider
+      value={useAppWindowControls ? <WindowControls /> : null}
+    >
+      <div className="flex h-screen overflow-hidden bg-app text-fg-1 selection:bg-action/25">
+        <Sidebar
+          activeApp={activeApp}
+          view={currentView}
+          settingsSection={settingsSection}
+          onSelectApp={selectApp}
+          onOpenSettings={(section) => openSettings(section ?? "general")}
+          onSelectSettingsSection={(section) => {
+            setAppConfigScrollTarget(undefined);
+            setSettingsSection(section);
+          }}
+          onExitSettings={exitSettings}
+        />
+        <main
+          ref={mainScrollRef}
+          id="content-area"
+          className="relative isolate flex min-w-0 flex-1 flex-col overflow-hidden bg-app"
+        >
+          <div
+            key={currentView === "settings" ? "settings" : "app"}
+            className="flex min-h-0 flex-1 flex-col"
+          >
+            <Suspense fallback={<PageLoading />}>{renderContent()}</Suspense>
+          </div>
+        </main>
+      </div>
+
+      <Suspense fallback={null}>
+        {(isAddOpen || hasOpenedAdd) && (
+          <AddProviderDialog
+            open={isAddOpen}
+            onOpenChange={setIsAddOpen}
+            appId={activeApp}
+            onSubmit={addProvider}
+            modeView={formModeView}
+          />
+        )}
+
+        <EditProviderHost
+          store={editProviderStore}
+          appId={activeApp}
+          onSubmit={handleEditProvider}
+          isProxyTakeover={isCurrentAppTakeoverActive}
+          currentProviderId={currentProviderId}
+        />
+      </Suspense>
+
+      <ConfirmDialog
+        isOpen={Boolean(deleteTarget)}
+        title={t("confirm.deleteProvider")}
+        message={
+          deleteTarget
+            ? t("confirm.deleteProviderMessage", { name: deleteTarget.name })
+            : ""
+        }
+        variant="destructive"
+        onConfirm={() => void handleConfirmDelete()}
+        onCancel={() => setDeleteTarget(null)}
+      />
+
+      <ConfirmDialog
+        isOpen={pendingLeave !== null}
+        title={t("common.unsavedLeaveTitle")}
+        message={t("common.unsavedLeaveMessage")}
+        confirmText={t("common.unsavedLeaveConfirm")}
+        cancelText={t("common.unsavedLeaveCancel")}
+        zIndex="top"
+        onConfirm={() => {
+          const proceed = pendingLeave;
+          setPendingLeave(null);
+          discardUnsavedChanges();
+          proceed?.();
+        }}
+        onCancel={() => setPendingLeave(null)}
+      />
+
+      <FirstRunNoticeDialog />
+    </WindowControlsContext.Provider>
+  );
+}
+
+export default App;

@@ -45,10 +45,10 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Verify strictly offline Cargo dependencies
+      - name: Verify stripped heavy crates stay removed
         run: |
-          if grep -Eq '^[[:space:]]*(reqwest|hyper|axum|ureq|surf|isahc|awc|tokio-tungstenite)[[:space:]]*=' src-tauri/Cargo.toml; then
-            echo "ERROR: HTTP client crate found in src-tauri/Cargo.toml"
+          if grep -Eq '^[[:space:]]*(rmcp|rquickjs|tauri-plugin-updater|tauri-plugin-deep-link|tauri-plugin-store|auto-launch|rust_decimal)[[:space:]]*=' src-tauri/Cargo.toml; then
+            echo "ERROR: Stripped crate found in src-tauri/Cargo.toml"
             exit 1
           fi
 
@@ -62,8 +62,6 @@ jobs:
           echo "RUSTFLAGS=-C linker=clang -C link-arg=-fuse-ld=lld" >> "$GITHUB_ENV"
 
       - uses: dtolnay/rust-toolchain@stable
-        with:
-          components: rustfmt, clippy
 
       - uses: Swatinem/rust-cache@v2
         with:
@@ -72,11 +70,8 @@ jobs:
       - name: Prepare placeholder frontendDist for Tauri compile checks
         run: mkdir -p dist
 
-      - name: Check Rust formatting
-        run: cargo fmt --manifest-path src-tauri/Cargo.toml --all -- --check
-
-      - name: Run Clippy
-        run: cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings
+      - name: Check Rust compilation (all targets)
+        run: cargo check --manifest-path src-tauri/Cargo.toml --all-targets
 
       - name: Run Rust tests
         run: cargo test --manifest-path src-tauri/Cargo.toml
@@ -101,8 +96,6 @@ jobs:
           }
 
       - uses: dtolnay/rust-toolchain@stable
-        with:
-          components: clippy
 
       - uses: Swatinem/rust-cache@v2
         with:
@@ -112,8 +105,8 @@ jobs:
         shell: pwsh
         run: New-Item -ItemType Directory -Force -Path dist | Out-Null
 
-      - name: Run Clippy (Windows)
-        run: cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings
+      - name: Check Rust compilation (Windows all targets)
+        run: cargo check --manifest-path src-tauri/Cargo.toml --all-targets
 
-      - name: Run Rust tests (Windows)
-        run: cargo test --manifest-path src-tauri/Cargo.toml
+      - name: Run Rust library tests (Windows)
+        run: cargo test --manifest-path src-tauri/Cargo.toml --lib

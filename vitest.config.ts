@@ -1,4 +1,4 @@
-import { fileURLToPath, URL } from "node:url";
+import path from "node:path";
 import { defineConfig } from "vitest/config";
 import react from "@vitejs/plugin-react";
 
@@ -6,13 +6,16 @@ export default defineConfig({
   plugins: [react()],
   resolve: {
     alias: {
-      "@": fileURLToPath(new URL("./src", import.meta.url)),
+      "@": path.resolve(__dirname, "./src"),
     },
   },
   test: {
-    include: ["{src,tests}/**/*.{test,spec}.{ts,tsx}"],
+    include: ["{src,tests}/**/*.{test,spec}.{ts,tsx,js,jsx}"],
     environment: "jsdom",
-    setupFiles: ["./tests/setupTests.ts"],
+    setupFiles: ["./tests/setupGlobals.ts", "./tests/setupTests.ts"],
     globals: true,
+    coverage: {
+      reporter: ["text", "lcov"],
+    },
   },
 });

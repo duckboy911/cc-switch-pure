@@ -1,0 +1,54 @@
+import { useMemo } from "react";
+import { useQueries } from "@tanstack/react-query";
+import type { AppId } from "@/lib/api";
+import { useProxyStatusQuery } from "@/lib/query/proxy";
+import { proxyApi } from "@/lib/api/proxy";
+import type { AppMode } from "@/types/proxy";
+import { ROUTE_MODE_APP_IDS, appHas } from "@/config/appSpecs";
+
+export interface AppNavStatus {
+  mode: AppMode;
+  /** 需要处理：在路由 / 聚合，但路由服务没在运行 */
+  alert: boolean;
+}
+
+/**
+ * 侧栏需要的状态：每个应用的模式标签和代理服务状态。
+ */
+export function useSidebarStatus() {
+  const { data: proxyStatus } = useProxyStatusQuery();
+  const modeQueries = useQueries({
+    queries: ROUTE_MODE_APP_IDS.map((app) => ({
+      queryKey: ["providers", app, "mode"],
+      queryFn: () => proxyApi.getAppMode(app),
+      staleTime: 30_000,
+    })),
+  });
+
+  const serviceRunning = proxyStatus?.running ?? false;
+  const modes = ROUTE_MODE_APP_IDS.map(
+    (_, index) => modeQueries[index]?.data?.mode,
+  );
+  const modeKey = modes.join(",");
+
+  const appStatus = useMemo(() => {
+    return (app: AppId): AppNavStatus => {
+      if (!appHas(app, "routeMode")) {
+        return { mode: "direct", alert: false };
+      }
+      const mode = modes[ROUTE_MODE_APP_IDS.indexOf(app)] ?? "direct";
+      return {
+        mode,
+        alert:
+          mode !== "direct" && proxyStatus !== undefined && !serviceRunning,
+      };
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [proxyStatus, serviceRunning, modeKey]);
+
+  return {
+    appStatus,
+    proxyRunning: serviceRunning,
+    proxyStatus,
+  };
+}
