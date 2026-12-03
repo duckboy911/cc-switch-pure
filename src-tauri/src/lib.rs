@@ -765,6 +765,7 @@ pub fn run() {
             // Settings & proxy feature configs
             commands::get_settings,
             commands::save_settings,
+            commands::codex_forces_multi_agent_v2,
             commands::restart_app,
             commands::get_app_config_dir_override,
             commands::set_app_config_dir_override,

@@ -229,20 +229,13 @@ pub fn provider_needs_responses_namespace_flatten(
 /// True when this Codex provider talks native Responses to first-party xAI
 /// (`api.x.ai`).
 fn provider_is_xai_native_responses(provider: &Provider) -> bool {
-    let config_text = provider
-        .settings_config
-        .get("config")
-        .and_then(|v| v.as_str())
-        .unwrap_or("");
-
-    let Some(wire_api) = extract_codex_wire_api_from_toml(config_text) else {
-        return false;
-    };
-    if !wire_api.eq_ignore_ascii_case("responses") {
+    if codex_provider_uses_chat_completions(provider) || codex_provider_uses_anthropic(provider) {
         return false;
     }
 
-    extract_codex_base_url(config_text)
+    CodexAdapter::new()
+        .extract_base_url(provider)
+        .ok()
         .is_some_and(|url| crate::codex_config::codex_url_host_matches_any(&url, &["api.x.ai"]))
 }
 

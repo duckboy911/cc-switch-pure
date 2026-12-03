@@ -1,4 +1,5 @@
 import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { EditorView } from "@codemirror/view";
 import { describe, expect, it, vi } from "vitest";
 import { useState } from "react";
 import JsonEditor from "@/components/JsonEditor";
@@ -86,14 +87,11 @@ describe("JsonEditor 外部同步不得回吐成用户输入", () => {
     fireEvent.click(screen.getByText("swap"));
 
     // 模拟用户输入：直接改 CodeMirror 文档（非外部同步事务）
-    const view = (
-      document.querySelector(".cm-content") as HTMLElement & {
-        cmView?: { view: { dispatch: (spec: unknown) => void } };
-      }
-    )?.cmView?.view;
+    const editorRoot = document.querySelector(".cm-editor") as HTMLElement | null;
+    const view = editorRoot ? EditorView.findFromDOM(editorRoot) : null;
     expect(view).toBeTruthy();
     if (!view) {
-      throw new Error("CodeMirror view was not attached to .cm-content");
+      throw new Error("CodeMirror view was not attached to .cm-editor");
     }
     view.dispatch({ changes: { from: 0, to: 0, insert: " " } });
 

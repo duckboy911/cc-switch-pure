@@ -157,12 +157,26 @@ fn json_migration_imports_provider_data_and_common_snippets() {
         .unwrap()
         .expect("migrated provider");
     assert_eq!(loaded.name, "Test Claude");
+    let current_id: Option<String> = {
+        let conn = db.conn.lock().unwrap();
+        conn.query_row(
+            "SELECT id FROM providers WHERE app_type = 'claude' AND is_current = 1 LIMIT 1",
+            [],
+            |row| row.get(0),
+        )
+        .ok()
+    };
+    assert_eq!(current_id.as_deref(), Some("p1"));
+    let all_claude = db.get_all_providers(&AppType::Claude).unwrap();
     assert_eq!(
-        db.get_current_provider(&AppType::Claude).unwrap().as_deref(),
-        Some("p1")
-    );
-    assert_eq!(
-        loaded.meta.unwrap().custom_endpoints.len(),
+        all_claude
+            .get("p1")
+            .unwrap()
+            .meta
+            .as_ref()
+            .unwrap()
+            .custom_endpoints
+            .len(),
         1
     );
     assert_eq!(

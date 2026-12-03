@@ -21,7 +21,7 @@ export const settingsApi = {
 
   /** Codex 的 config.toml 是否用 [features] multi_agent_v2 强制了新版子 agent 工具 */
   async codexForcesMultiAgentV2(): Promise<boolean> {
-    return false;
+    return await invoke("codex_forces_multi_agent_v2");
   },
 
   async restart(): Promise<boolean> {

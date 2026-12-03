@@ -19,6 +19,16 @@ pub async fn get_settings() -> Result<crate::settings::AppSettings, String> {
 }
 
 #[tauri::command]
+pub async fn codex_forces_multi_agent_v2() -> Result<bool, String> {
+    tauri::async_runtime::spawn_blocking(|| {
+        let text = crate::codex_config::read_codex_config_text().unwrap_or_default();
+        crate::codex_config::codex_config_forces_multi_agent_v2(&text)
+    })
+    .await
+    .map_err(|error| format!("读取 Codex 配置失败: {error}"))
+}
+
+#[tauri::command]
 pub async fn save_settings(
     state: tauri::State<'_, crate::store::AppState>,
     settings: crate::settings::AppSettings,

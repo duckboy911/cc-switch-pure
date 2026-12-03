@@ -50,8 +50,8 @@ for j in d.get("jobs", []):
         [ -z "$JID" ] && continue
         echo "--- FAIL: $JNAME (job $JID) ---"
         gh api "repos/duckboy911/cc-switch-pure/actions/jobs/$JID/logs" 2>/dev/null \
-          | sed -E 's/^[0-9TZ:.-]+ //' \
-          | grep -E "error(\[E[0-9]+\])?:|-->|Diff in|TS[0-9]+:|FAIL |AssertionError|panicked|cannot find|unresolved import|no method named|mismatched types|not found in|##\[error\]|ERR_PNPM|Cannot find" \
+          | sed -E 's/\x1b\[[0-9;]*[mK]//g; s/^[0-9TZ:.-]+ //' \
+          | grep -E "error(\[E[0-9]+\])?:|Diff in|TS[0-9]+:|FAIL |AssertionError|panicked|cannot find|unresolved import|no method named|mismatched types|not found in|##\[error\]|ERR_PNPM|Cannot find|test result: FAILED|---- .* stdout ----" \
           | head -n 160 || true
       done <<< "$FAILED_JOBS"
       exit 1

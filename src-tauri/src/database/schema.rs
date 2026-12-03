@@ -164,13 +164,17 @@ impl Database {
         )
         .map_err(|e| AppError::Database(e.to_string()))?;
 
-        // 为故障转移队列创建索引
-        conn.execute(
-            "CREATE INDEX IF NOT EXISTS idx_providers_failover
-             ON providers(app_type, in_failover_queue, sort_index)",
-            [],
-        )
-        .map_err(|e| AppError::Database(e.to_string()))?;
+        // 为故障转移队列创建索引（旧版备份导入时尚未补全列，延迟到 migrate_v0_to_v1 创建）
+        if Self::has_column(conn, "providers", "in_failover_queue")?
+            && Self::has_column(conn, "providers", "sort_index")?
+        {
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_providers_failover
+                 ON providers(app_type, in_failover_queue, sort_index)",
+                [],
+            )
+            .map_err(|e| AppError::Database(e.to_string()))?;
+        }
 
         Ok(())
     }
@@ -249,6 +253,12 @@ impl Database {
                 "in_failover_queue",
                 "BOOLEAN NOT NULL DEFAULT 0",
             )?;
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_providers_failover
+                 ON providers(app_type, in_failover_queue, sort_index)",
+                [],
+            )
+            .map_err(|e| AppError::Database(e.to_string()))?;
         }
         Ok(())
     }

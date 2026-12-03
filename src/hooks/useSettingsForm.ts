@@ -57,6 +57,8 @@ export interface UseSettingsFormResult {
 
 export function useSettingsForm(): UseSettingsFormResult {
   const { i18n } = useTranslation();
+  const i18nRef = useRef(i18n);
+  i18nRef.current = i18n;
   const { data, isLoading } = useSettingsQuery();
 
   const readPersistedLanguage = useCallback((): Language => {
@@ -66,8 +68,8 @@ export function useSettingsForm(): UseSettingsFormResult {
         return normalizeLanguage(stored);
       }
     }
-    return normalizeLanguage(i18n.language);
-  }, [i18n]);
+    return normalizeLanguage(i18nRef.current.language);
+  }, []);
 
   const savedSettings = useMemo(
     () => (data ? normalizeSettings(data, readPersistedLanguage) : null),
@@ -78,15 +80,12 @@ export function useSettingsForm(): UseSettingsFormResult {
     savedSettings?.language ?? DEFAULT_LANGUAGE,
   );
 
-  const syncLanguage = useCallback(
-    (lang: Language) => {
-      const current = normalizeLanguage(i18n.language);
-      if (current !== lang) {
-        void i18n.changeLanguage(lang);
-      }
-    },
-    [i18n],
-  );
+  const syncLanguage = useCallback((lang: Language) => {
+    const current = normalizeLanguage(i18nRef.current.language);
+    if (current !== lang) {
+      void i18nRef.current.changeLanguage(lang);
+    }
+  }, []);
 
   useEffect(() => {
     if (!savedSettings) return;
