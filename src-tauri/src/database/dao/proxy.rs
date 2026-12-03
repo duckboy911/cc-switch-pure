@@ -9,6 +9,22 @@ use rusqlite::OptionalExtension;
 
 use super::super::{lock_conn, lock_recovering, Database};
 
+pub(crate) const PRICING_SOURCE_RESPONSE: &str = "response";
+pub(crate) const PRICING_SOURCE_REQUEST: &str = "request";
+
+fn validate_pricing_source(value: &str) -> Result<&str, AppError> {
+    let trimmed = value.trim();
+    if trimmed == PRICING_SOURCE_RESPONSE || trimmed == PRICING_SOURCE_REQUEST {
+        Ok(trimmed)
+    } else {
+        Err(AppError::localized(
+            "error.invalidPricingMode",
+            format!("无效计费模式: {value}"),
+            format!("Invalid pricing mode: {value}"),
+        ))
+    }
+}
+
 impl Database {
     // ==================== Global Proxy Config ====================
 
@@ -81,6 +97,83 @@ impl Database {
                 config.listen_port as i32,
                 if config.enable_logging { 1 } else { 0 },
             ],
+        )
+        .map_err(|e| AppError::Database(e.to_string()))?;
+
+        Ok(())
+    }
+
+    /// 获取计费模式来源
+    pub async fn get_pricing_model_source(&self, app_type: &AppType) -> Result<String, AppError> {
+        if let Some(value) = self.read_cache.pricing_source.get(app_type.as_str()) {
+            return Ok(value);
+        }
+        let app_type = app_type.clone();
+        self.run_blocking(move |db| db.get_pricing_model_source_sync(&app_type))
+            .await
+    }
+
+    /// Already-blocking usage workers use this directly, avoiding nested worker waits.
+    pub(crate) fn get_pricing_model_source_sync(
+        &self,
+        app_type: &AppType,
+    ) -> Result<String, AppError> {
+        self.read_cache
+            .pricing_source
+            .get_or_load(app_type.as_str(), || {
+                self.load_pricing_model_source(app_type)
+            })
+    }
+
+    fn load_pricing_model_source(&self, app_type: &AppType) -> Result<String, AppError> {
+        let result = {
+            let conn = lock_conn!(self.conn);
+            conn.query_row(
+                "SELECT pricing_model_source FROM proxy_config WHERE app_type = ?1",
+                [app_type],
+                |row| row.get(0),
+            )
+        };
+
+        match result {
+            Ok(value) => Ok(value),
+            Err(rusqlite::Error::QueryReturnedNoRows) => {
+                self.init_proxy_config_rows()?;
+                Ok(PRICING_SOURCE_RESPONSE.to_string())
+            }
+            Err(e) => Err(AppError::Database(e.to_string())),
+        }
+    }
+
+    /// 设置计费模式来源
+    pub async fn set_pricing_model_source(
+        &self,
+        app_type: &AppType,
+        value: &str,
+    ) -> Result<(), AppError> {
+        let app_type = app_type.clone();
+        let value = value.to_owned();
+        self.run_blocking(move |db| db.set_pricing_model_source_sync(&app_type, &value))
+            .await
+    }
+
+    fn set_pricing_model_source_sync(
+        &self,
+        app_type: &AppType,
+        value: &str,
+    ) -> Result<(), AppError> {
+        let trimmed = validate_pricing_source(value)?;
+
+        // 确保行存在
+        self.ensure_proxy_config_row_exists(app_type)?;
+
+        let conn = lock_conn!(self.conn);
+        conn.execute(
+            "UPDATE proxy_config SET
+                pricing_model_source = ?2,
+                updated_at = datetime('now')
+             WHERE app_type = ?1",
+            rusqlite::params![app_type, trimmed],
         )
         .map_err(|e| AppError::Database(e.to_string()))?;
 
@@ -217,6 +310,43 @@ impl Database {
         ) {
             self.advance_route_revision(&app);
         }
+
+        Ok(())
+    }
+
+    /// 确保指定 app_type 的 proxy_config 行存在（同步版本，用于 set_* 函数）
+    ///
+    /// 使用与 schema.rs seed 相同的 per-app 默认值
+    fn ensure_proxy_config_row_exists(&self, app_type: &AppType) -> Result<(), AppError> {
+        let conn = lock_conn!(self.conn);
+
+        let (retries, fb_timeout, idle_timeout, cb_fail, cb_succ, cb_timeout, cb_rate, cb_min) =
+            match app_type {
+                AppType::Claude => (6, 90, 180, 8, 3, 90, 0.7, 15),
+                AppType::Codex => (3, 60, 120, 4, 2, 60, 0.6, 10),
+                _ => (3, 60, 120, 4, 2, 60, 0.6, 10),
+            };
+
+        conn.execute(
+            "INSERT OR IGNORE INTO proxy_config (
+                app_type, max_retries,
+                streaming_first_byte_timeout, streaming_idle_timeout, non_streaming_timeout,
+                circuit_failure_threshold, circuit_success_threshold, circuit_timeout_seconds,
+                circuit_error_rate_threshold, circuit_min_requests
+            ) VALUES (?1, ?2, ?3, ?4, 600, ?5, ?6, ?7, ?8, ?9)",
+            rusqlite::params![
+                app_type,
+                retries,
+                fb_timeout,
+                idle_timeout,
+                cb_fail,
+                cb_succ,
+                cb_timeout,
+                cb_rate,
+                cb_min
+            ],
+        )
+        .map_err(|e| AppError::Database(e.to_string()))?;
 
         Ok(())
     }
@@ -593,6 +723,32 @@ mod tests {
     use crate::app_config::AppType;
     use crate::database::Database;
     use crate::error::AppError;
+
+    #[tokio::test]
+    async fn test_pricing_model_source_round_trip_and_validation() -> Result<(), AppError> {
+        let db = Database::memory()?;
+
+        let default = db.get_pricing_model_source(&AppType::Claude).await?;
+        assert_eq!(default, "response");
+
+        db.set_pricing_model_source(&AppType::Claude, "request")
+            .await?;
+        let updated = db.get_pricing_model_source(&AppType::Claude).await?;
+        assert_eq!(updated, "request");
+
+        let err = db
+            .set_pricing_model_source(&AppType::Claude, "invalid")
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            AppError::Localized {
+                key: "error.invalidPricingMode",
+                ..
+            }
+        ));
+        Ok(())
+    }
 
     #[tokio::test]
     async fn test_proxy_config_round_trip_for_claude_and_codex() -> Result<(), AppError> {

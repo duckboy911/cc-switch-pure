@@ -1,11 +1,11 @@
 # CC Switch Pure
 
-A lightweight provider switcher and local proxy router for Claude Code and Codex that manages endpoints, credentials, protocol translation, and multi-provider aggregation without taking ownership of each tool's wider configuration.
+A lightweight provider switcher, local proxy router, and usage analytics workspace for Claude Code, Codex, Pi, DeepSeek Harness, and ZCode that manages endpoints, credentials, protocol translation, multi-provider aggregation, and token cost visibility without taking ownership of each tool's wider configuration.
 
 ## Language
 
 **Target Agent**:
-An external AI coding tool whose connection settings this application manages (strictly Claude Code and Codex).
+An external AI coding tool whose connection settings this application manages (Claude Code, Codex, Pi, DeepSeek Harness, and ZCode).
 _Avoid_: Tool, App, Client, CLI
 
 **Provider**:
@@ -51,3 +51,11 @@ _Avoid_: Fallback, Retry chain, Load balancing
 **Config Drift**:
 A mismatch between the **Owned Fields** currently present in a **Target Agent**'s **Live Config** and the state expected by this application, caused by external edits.
 _Avoid_: Out of sync, Dirty state, Conflict
+
+**Additive Mode**:
+The management model used for **Target Agents** (Pi, DeepSeek Harness, and ZCode) whose **Live Config** holds multiple **Providers** concurrently rather than a single **Active Provider**, so adding, editing, or removing a **Provider** updates only its own entry while leaving other entries intact.
+_Avoid_: Multi-entry mode, Append mode, Overlay mode
+
+**Usage Center**:
+The unified cost and token analytics view combining live **Local Proxy** request accounting with incremental scans of each **Target Agent**'s local session logs, priced against editable model rates and display currency exchange rates.
+_Avoid_: Telemetry, Billing dashboard, Quota monitor

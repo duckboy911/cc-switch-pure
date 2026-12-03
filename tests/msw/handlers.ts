@@ -103,6 +103,55 @@ export const handlers = [
     return success(true);
   }),
 
+  http.post(`${TAURI_ENDPOINT}/add_provider_to_live_config`, () =>
+    success(true),
+  ),
+
+  http.post(`${TAURI_ENDPOINT}/remove_provider_from_live_config`, () =>
+    success(true),
+  ),
+
+  http.post(`${TAURI_ENDPOINT}/get_pi_current_state`, () =>
+    success({
+      enabledProviderIds: [],
+      defaultProviderId: null,
+    }),
+  ),
+
+  http.post(`${TAURI_ENDPOINT}/dsh_account_status`, () =>
+    success({
+      signedIn: false,
+      expired: false,
+      issuer: null,
+      profile: null,
+      wallets: [],
+      bonusWallets: [],
+      usageUrl: null,
+      topUpUrl: null,
+      error: null,
+    }),
+  ),
+
+  http.post(`${TAURI_ENDPOINT}/dsh_account_sign_out`, () => success(null)),
+
+  http.post(`${TAURI_ENDPOINT}/dsh_account_login_start`, () =>
+    success({
+      flowId: "mock-dsh-flow",
+      authUrl: "https://platform.deepseek.com/dsh/authorize",
+      expiresIn: 300,
+    }),
+  ),
+
+  http.post(`${TAURI_ENDPOINT}/dsh_account_login_poll`, () => success(false)),
+
+  http.post(`${TAURI_ENDPOINT}/dsh_account_login_cancel`, () => success(null)),
+
+  http.post(`${TAURI_ENDPOINT}/import_zcode_providers_from_live`, () =>
+    success(0),
+  ),
+
+  http.post(`${TAURI_ENDPOINT}/get_zcode_live_provider_ids`, () => success([])),
+
   http.post(`${TAURI_ENDPOINT}/import_default_config`, async () => {
     resetProviderState();
     return success(true);
@@ -134,7 +183,14 @@ export const handlers = [
 
   http.post(`${TAURI_ENDPOINT}/get_config_dir`, async ({ request }) => {
     const { app } = await withJson<{ app: AppId }>(request);
-    return success(app === "claude" ? "/default/claude" : "/default/codex");
+    const defaults: Record<AppId, string> = {
+      claude: "/default/claude",
+      codex: "/default/codex",
+      pi: "/default/pi",
+      dsh: "/default/dsh",
+      zcode: "/default/zcode",
+    };
+    return success(defaults[app] ?? "/default/claude");
   }),
 
   http.post(`${TAURI_ENDPOINT}/is_portable_mode`, () => success(false)),
@@ -209,6 +265,68 @@ export const handlers = [
 
   http.post(`${TAURI_ENDPOINT}/codex_forces_multi_agent_v2`, () =>
     success(false),
+  ),
+
+  // Usage Center default handlers
+  http.post(`${TAURI_ENDPOINT}/get_usage_summary`, () =>
+    success({
+      totalRequests: 0,
+      totalCost: "0",
+      totalInputTokens: 0,
+      totalOutputTokens: 0,
+      totalCacheCreationTokens: 0,
+      totalCacheReadTokens: 0,
+      realTotalTokens: 0,
+      successRate: 100,
+      cacheHitRate: 0,
+    }),
+  ),
+  http.post(`${TAURI_ENDPOINT}/get_usage_summary_by_app`, () => success([])),
+  http.post(`${TAURI_ENDPOINT}/get_usage_trends`, () => success([])),
+  http.post(`${TAURI_ENDPOINT}/get_usage_first_date`, () => success(null)),
+  http.post(`${TAURI_ENDPOINT}/get_provider_stats`, () => success([])),
+  http.post(`${TAURI_ENDPOINT}/get_model_stats`, () => success([])),
+  http.post(`${TAURI_ENDPOINT}/get_request_logs`, () =>
+    success({ data: [], total: 0, page: 1, pageSize: 20 }),
+  ),
+  http.post(`${TAURI_ENDPOINT}/get_request_detail`, () => success(null)),
+  http.post(`${TAURI_ENDPOINT}/get_model_pricing`, () => success([])),
+  http.post(`${TAURI_ENDPOINT}/update_model_pricing`, () => success(null)),
+  http.post(`${TAURI_ENDPOINT}/update_model_pricing_batch`, () => success(0)),
+  http.post(`${TAURI_ENDPOINT}/delete_model_pricing`, () => success(null)),
+  http.post(`${TAURI_ENDPOINT}/get_models_dev_sync_config`, () =>
+    success({
+      config: {
+        autoSyncEnabled: false,
+        providers: [],
+        models: [],
+        lastSyncAt: null,
+        lastError: null,
+      },
+    }),
+  ),
+  http.post(`${TAURI_ENDPOINT}/save_models_dev_sync_config`, () =>
+    success(null),
+  ),
+  http.post(`${TAURI_ENDPOINT}/record_models_dev_sync_result`, () =>
+    success(null),
+  ),
+  http.post(`${TAURI_ENDPOINT}/fetch_models_dev`, () => success({})),
+  http.post(`${TAURI_ENDPOINT}/get_pricing_model_source`, () =>
+    success("response"),
+  ),
+  http.post(`${TAURI_ENDPOINT}/set_pricing_model_source`, () => success(null)),
+  http.post(`${TAURI_ENDPOINT}/sync_session_usage`, () =>
+    success({ imported: 0, skipped: 0, errors: [] }),
+  ),
+  http.post(`${TAURI_ENDPOINT}/get_session_usage_last_sync`, () =>
+    success(null),
+  ),
+  http.post(`${TAURI_ENDPOINT}/rebuild_codex_usage`, () =>
+    success({ imported: 0, skipped: 0, errors: [] }),
+  ),
+  http.post(`${TAURI_ENDPOINT}/fetch_exchange_rates`, () =>
+    success({ base: "USD", rates: { USD: 1, CNY: 7.2 }, fetchedAt: 0 }),
   ),
 
   http.post(`${TAURI_ENDPOINT}/sync_codex_desktop_model_state`, () =>

@@ -5,17 +5,29 @@
 use super::{
     content_encoding::{decompress_body_with_limit, get_content_encoding, DecompressError},
     forwarder::ActiveConnectionGuard,
+    handler_config::{StreamUsageEventFilter, UsageParserConfig},
     handler_context::{RequestContext, StreamingTimeoutConfig},
     hyper_client::{ProxyResponse, MAX_RESPONSE_BODY_BYTES},
+    server::ProxyState,
     sse::{strip_sse_field, SseBuffer},
+    usage::parser::TokenUsage,
     ProxyError,
 };
+use crate::database::PRICING_SOURCE_REQUEST;
 use axum::http::{header::HeaderMap, HeaderName};
 use axum::response::{IntoResponse, Response};
 use bytes::Bytes;
 use futures::stream::{Stream, StreamExt};
 use serde_json::Value;
-use std::time::Duration;
+use std::{
+    collections::VecDeque,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, OnceLock,
+    },
+    time::Duration,
+};
+use tokio::sync::Mutex;
 
 // ============================================================================
 // 响应头处理
@@ -135,8 +147,9 @@ pub(crate) async fn read_decoded_body(
 /// 上游标了 `text/event-stream` 就是流；客户端要的是流（`request_is_stream`）、
 /// 上游 2xx 却完全不带 Content-Type 时也按流处理。chatgpt.com 的 Codex
 /// Responses 回包就不带这个头：当成整包读会把实时输出攒到回合结束才一次性
-/// 交给客户端。只认“缺头”，不认任意非 JSON：网关忽略
-/// `stream: true`、回一个标成 `text/plain` 的 JSON 时，仍按整包处理。
+/// 交给客户端，SSE 文本按 JSON 解析失败，用量记成 0（会话日志导入随之去重
+/// 不上，同一回合出现两行）。只认“缺头”，不认任意非 JSON：网关忽略
+/// `stream: true`、回一个标成 `text/plain` 的 JSON 时，仍按整包解析用量。
 #[inline]
 pub fn is_sse_response(response: &ProxyResponse, request_is_stream: bool) -> bool {
     response.is_sse()
@@ -149,6 +162,8 @@ pub fn is_sse_response(response: &ProxyResponse, request_is_stream: bool) -> boo
 pub async fn handle_streaming(
     response: ProxyResponse,
     ctx: &RequestContext,
+    state: &ProxyState,
+    parser_config: &UsageParserConfig,
     connection_guard: Option<ActiveConnectionGuard>,
 ) -> Response {
     let (response, terminal_hook) = response.take_success_terminal_hook();
@@ -196,6 +211,9 @@ pub async fn handle_streaming(
     // 创建字节流
     let stream = response.bytes_stream();
 
+    // 创建使用量收集器；关闭 usage logging 时不要在流式热路径上解析每个 SSE event。
+    let usage_collector = create_usage_collector(ctx, state, status.as_u16(), parser_config);
+
     // 获取流式超时配置
     let timeout_config = ctx.streaming_timeout_config();
 
@@ -203,6 +221,7 @@ pub async fn handle_streaming(
     let logged_stream = create_logged_passthrough_stream_with_model_rewrite(
         stream,
         ctx.tag,
+        usage_collector,
         timeout_config,
         connection_guard,
         terminal_hook,
@@ -223,6 +242,8 @@ pub async fn handle_streaming(
 pub async fn handle_non_streaming(
     response: ProxyResponse,
     ctx: &RequestContext,
+    state: &ProxyState,
+    parser_config: &UsageParserConfig,
     // guard 在函数 scope 内持有，整包响应读取完成后随函数返回一并 drop
     _connection_guard: Option<ActiveConnectionGuard>,
 ) -> Result<Response, ProxyError> {
@@ -252,7 +273,79 @@ pub async fn handle_non_streaming(
         body_bytes.len()
     );
 
-    // Claude /v1/messages 透传：把响应 model 写回客户端请求模型，
+    // 解析并记录使用量。关闭 usage logging 时直接跳过，避免非流式响应整包 JSON parse。
+    if usage_logging_enabled(state) {
+        if let Ok(json_value) = serde_json::from_slice::<Value>(&body_bytes) {
+            // 解析使用量
+            if let Some(usage) = (parser_config.response_parser)(&json_value) {
+                // 归因优先级：usage 解析出的模型 → 响应 model 字段 → 映射后的出站
+                // 模型（路由接管真值）→ 客户端请求模型。空字符串视为缺失。
+                let model = usage
+                    .model
+                    .clone()
+                    .filter(|m| !m.is_empty())
+                    .or_else(|| {
+                        json_value
+                            .get("model")
+                            .and_then(|m| m.as_str())
+                            .filter(|m| !m.is_empty())
+                            .map(str::to_string)
+                    })
+                    .or_else(|| ctx.outbound_model.clone())
+                    .unwrap_or_else(|| ctx.request_model.clone());
+
+                spawn_log_usage(
+                    state,
+                    ctx,
+                    usage,
+                    &model,
+                    &ctx.request_model,
+                    status.as_u16(),
+                    false,
+                );
+            } else {
+                let model = json_value
+                    .get("model")
+                    .and_then(|m| m.as_str())
+                    .filter(|m| !m.is_empty())
+                    .map(str::to_string)
+                    .or_else(|| ctx.outbound_model.clone())
+                    .unwrap_or_else(|| ctx.request_model.clone());
+                spawn_log_usage(
+                    state,
+                    ctx,
+                    TokenUsage::default(),
+                    &model,
+                    &ctx.request_model,
+                    status.as_u16(),
+                    false,
+                );
+                log::debug!(
+                    "[{}] 未能解析 usage 信息，跳过记录",
+                    parser_config.app_type_str
+                );
+            }
+        } else {
+            log::debug!(
+                "[{}] <<< 响应 (非 JSON): {} bytes",
+                ctx.tag,
+                body_bytes.len()
+            );
+            spawn_log_usage(
+                state,
+                ctx,
+                TokenUsage::default(),
+                ctx.outbound_model.as_deref().unwrap_or(&ctx.request_model),
+                &ctx.request_model,
+                status.as_u16(),
+                false,
+            );
+        }
+    } else {
+        log::debug!("[{}] usage logging 已关闭，跳过非流式 usage 解析", ctx.tag);
+    }
+
+    // Claude /v1/messages 透传：在 usage 解析之后把响应 model 写回客户端请求模型，
     // 避免 Claude Code 因 message.model 与本轮请求 model 不一致而剥离带 signature 的 thinking。
     let mut body_bytes = body_bytes;
     if status.is_success() && get_content_encoding(&response_headers).is_none() {
@@ -305,19 +398,578 @@ pub async fn handle_non_streaming(
 pub async fn process_response(
     response: ProxyResponse,
     ctx: &RequestContext,
+    state: &ProxyState,
+    parser_config: &UsageParserConfig,
     request_is_stream: bool,
     connection_guard: Option<ActiveConnectionGuard>,
 ) -> Result<Response, ProxyError> {
     if is_sse_response(&response, request_is_stream) {
-        Ok(handle_streaming(response, ctx, connection_guard).await)
+        Ok(handle_streaming(response, ctx, state, parser_config, connection_guard).await)
     } else {
-        handle_non_streaming(response, ctx, connection_guard).await
+        handle_non_streaming(response, ctx, state, parser_config, connection_guard).await
     }
 }
 
+// ============================================================================
+// SSE 使用量收集器
+// ============================================================================
+
+const MAX_HEAD_USAGE_EVENTS: usize = 32;
+const MAX_TAIL_USAGE_EVENTS: usize = 256;
 const MAX_PENDING_SSE_BYTES: usize = 64 * 1024 * 1024;
 
-/// Observe semantic completion of a compaction stream.
+type UsageCallbackWithTiming = Arc<dyn Fn(Vec<Value>, Option<u64>) + Send + Sync + 'static>;
+
+#[derive(Default)]
+struct CollectedSseEvents {
+    head: Vec<Value>,
+    tail: VecDeque<Value>,
+    dropped: usize,
+}
+
+impl CollectedSseEvents {
+    fn push(&mut self, event: Value) {
+        if self.head.len() < MAX_HEAD_USAGE_EVENTS {
+            self.head.push(event);
+            return;
+        }
+        if self.tail.len() == MAX_TAIL_USAGE_EVENTS {
+            self.tail.pop_front();
+            self.dropped += 1;
+        }
+        self.tail.push_back(event);
+    }
+
+    fn into_vec(self) -> Vec<Value> {
+        let mut events = self.head;
+        events.extend(self.tail);
+        events
+    }
+}
+
+/// SSE 使用量收集器
+#[derive(Clone)]
+pub struct SseUsageCollector {
+    inner: Arc<SseUsageCollectorInner>,
+}
+
+struct SseUsageCollectorInner {
+    events: Mutex<CollectedSseEvents>,
+    first_output_time: OnceLock<std::time::Instant>,
+    start_time: std::time::Instant,
+    on_complete: UsageCallbackWithTiming,
+    should_collect: Option<StreamUsageEventFilter>,
+    /// 观察的流是不是转换层合成的（上游格式与客户端格式不同）。
+    converted_stream: bool,
+    finished: AtomicBool,
+}
+
+impl SseUsageCollector {
+    /// 创建使用量收集器；`should_collect` 用来在 hot path 跳过与 usage 无关的事件。
+    pub fn new(
+        start_time: std::time::Instant,
+        should_collect: Option<StreamUsageEventFilter>,
+        callback: impl Fn(Vec<Value>, Option<u64>) + Send + Sync + 'static,
+    ) -> Self {
+        Self::build(start_time, should_collect, false, callback)
+    }
+
+    /// 观察转换层合成的流时用它（例如 OpenAI Chat 上游转成 Anthropic 给 Claude Code）。
+    ///
+    /// 转换器只在拿到可见内容时才合成内容帧：上游先做隐藏推理时，合成流里第一个
+    /// 内容帧要等推理结束、正文开始才出现，而输出 token（分子）仍含全部推理 token。
+    /// 按内容帧算首字会把推理时间扣出生成窗口，速度虚高好几倍。所以转换流沿用
+    /// 「第一个非元数据事件」的计时，推理时间留在分母里。
+    pub fn new_for_converted_stream(
+        start_time: std::time::Instant,
+        should_collect: Option<StreamUsageEventFilter>,
+        callback: impl Fn(Vec<Value>, Option<u64>) + Send + Sync + 'static,
+    ) -> Self {
+        Self::build(start_time, should_collect, true, callback)
+    }
+
+    fn build(
+        start_time: std::time::Instant,
+        should_collect: Option<StreamUsageEventFilter>,
+        converted_stream: bool,
+        callback: impl Fn(Vec<Value>, Option<u64>) + Send + Sync + 'static,
+    ) -> Self {
+        let on_complete: UsageCallbackWithTiming = Arc::new(callback);
+        Self {
+            inner: Arc::new(SseUsageCollectorInner {
+                events: Mutex::new(CollectedSseEvents::default()),
+                first_output_time: OnceLock::new(),
+                start_time,
+                on_complete,
+                should_collect,
+                converted_stream,
+                finished: AtomicBool::new(false),
+            }),
+        }
+    }
+
+    pub fn should_collect(&self, data: &str) -> bool {
+        self.inner
+            .should_collect
+            .map(|filter| filter(data))
+            .unwrap_or(true)
+    }
+
+    /// 观察一行 SSE data，记下首个输出事件的时间（`first_token_ms`）。
+    ///
+    /// 必须对每一行 data 调用，不能只看 usage 过滤器收下的事件：过滤器只挑带
+    /// usage 的事件，上游的开头事件不带 usage 时，首个被收下的就是结尾的
+    /// completed，生成时长被压到几毫秒，TPS 随之虚高。
+    pub fn observe_data(&self, event_name: Option<&str>, data: &str) {
+        if self.inner.first_output_time.get().is_some() {
+            return;
+        }
+        let starts_output = if self.inner.converted_stream {
+            sse_data_is_non_metadata_event(event_name, data)
+        } else {
+            sse_data_starts_output(event_name, data)
+        };
+        if starts_output {
+            let _ = self.inner.first_output_time.set(std::time::Instant::now());
+        }
+    }
+
+    /// 推送 SSE 事件
+    pub async fn push(&self, event: Value) {
+        let mut events = self.inner.events.lock().await;
+        events.push(event);
+    }
+
+    /// 完成收集并触发回调
+    pub async fn finish(&self) {
+        if self.inner.finished.swap(true, Ordering::SeqCst) {
+            return;
+        }
+
+        let collected = {
+            let mut guard = self.inner.events.lock().await;
+            std::mem::take(&mut *guard)
+        };
+        if collected.dropped > 0 {
+            log::debug!(
+                "SSE usage collector retained {} head + {} tail events (dropped {} middle events)",
+                collected.head.len(),
+                collected.tail.len(),
+                collected.dropped
+            );
+        }
+        let events = collected.into_vec();
+
+        let first_token_ms = self
+            .inner
+            .first_output_time
+            .get()
+            .map(|t| (*t - self.inner.start_time).as_millis() as u64);
+
+        (self.inner.on_complete)(events, first_token_ms);
+    }
+}
+
+/// 转换流的首字判定：跳过只宣告响应开始或保活的元数据事件，其余非空事件都算
+/// （见 [`SseUsageCollector::new_for_converted_stream`]）。Chat Completions / Gemini 的
+/// 分块没有事件类型，一律算。
+fn sse_data_is_non_metadata_event(event_name: Option<&str>, data: &str) -> bool {
+    let data = data.trim();
+    if data.is_empty() || data == "[DONE]" {
+        return false;
+    }
+    let event_type = match event_name.map(str::trim).filter(|name| !name.is_empty()) {
+        Some(name) => name.to_string(),
+        None => serde_json::from_str::<Value>(data)
+            .ok()
+            .and_then(|value| value.get("type")?.as_str().map(str::to_string))
+            .unwrap_or_default(),
+    };
+    !matches!(
+        event_type.as_str(),
+        "response.created" | "response.in_progress" | "ping" | "keepalive"
+    )
+}
+
+/// 判断 JSON 值是否包含实际内容（过滤 `null`、`""`、`[]`、`{}`）。
+fn json_value_non_empty(value: Option<&Value>) -> bool {
+    match value {
+        None | Some(Value::Null) => false,
+        Some(Value::String(s)) => !s.is_empty(),
+        Some(Value::Array(items)) => !items.is_empty(),
+        Some(Value::Object(map)) => !map.is_empty(),
+        Some(_) => true,
+    }
+}
+
+/// 判断一行 SSE data 是否标志着模型开始输出（按协议识别真实内容帧，跳过元数据/空壳帧）：
+/// - Anthropic：跳过 `message_start`、`ping`、空 `content_block_start(text)`、`message_delta`/`stop`；
+///   在 `content_block_delta` 含非空 `text`/`thinking`/`partial_json`，或 `content_block_start`
+///   宣告 `tool_use`/`server_tool_use`/`thinking`/`redacted_thinking`（或含非空 `text`）时触发。
+/// - OpenAI Responses：跳过 `response.created`/`in_progress`/`content_part.added`/`completed`/`failed`
+///   及 `output_item.added(message)`；在内容/推理/工具参数 delta 非空，或 `output_item.added`
+///   为 `function_call`/`custom_tool_call`/`reasoning` 时触发。
+/// - OpenAI Chat Completions：跳过空 `choices: []` 与不含 `delta` 的 usage 尾块；
+///   保留 `delta.role`（与 `content`/`refusal`/`reasoning_content`/`reasoning`/`tool_calls`/`function_call`
+///   并列触发），避免隐藏推理模型在推理前先发 role 首块时把思考耗时扣除、却在 `completion_tokens`
+///   中仍计入推理 token 而导致速度虚高（见 #9858）。
+/// - Gemini：仅在 `candidates[*].content.parts[*]` 含非空 `text` 或 `functionCall` 时触发。
+fn sse_data_starts_output(event_name: Option<&str>, data: &str) -> bool {
+    let data = data.trim();
+    if data.is_empty() || data == "[DONE]" {
+        return false;
+    }
+    let Ok(value) = serde_json::from_str::<Value>(data) else {
+        return false;
+    };
+
+    let event_type = value
+        .get("type")
+        .and_then(Value::as_str)
+        .or_else(|| event_name.map(str::trim).filter(|name| !name.is_empty()))
+        .unwrap_or("");
+
+    match event_type {
+        // Anthropic Messages SSE
+        "content_block_delta" => {
+            let Some(delta) = value.get("delta") else {
+                return false;
+            };
+            json_value_non_empty(delta.get("text"))
+                || json_value_non_empty(delta.get("thinking"))
+                || json_value_non_empty(delta.get("partial_json"))
+        }
+        "content_block_start" => {
+            let Some(block) = value.get("content_block") else {
+                return false;
+            };
+            matches!(
+                block.get("type").and_then(Value::as_str),
+                Some("tool_use" | "server_tool_use" | "thinking" | "redacted_thinking")
+            ) || json_value_non_empty(block.get("text"))
+        }
+        "message_start" | "message_delta" | "message_stop" | "content_block_stop" | "ping"
+        | "keepalive" | "error" => false,
+
+        // OpenAI Responses SSE
+        "response.output_text.delta"
+        | "response.refusal.delta"
+        | "response.reasoning.delta"
+        | "response.reasoning_text.delta"
+        | "response.reasoning_summary_text.delta"
+        | "response.function_call_arguments.delta"
+        | "response.custom_tool_call_input.delta" => json_value_non_empty(value.get("delta")),
+        "response.output_item.added" => matches!(
+            value.pointer("/item/type").and_then(Value::as_str),
+            Some("function_call" | "custom_tool_call" | "reasoning")
+        ),
+        other if other.starts_with("response.") => false,
+
+        // OpenAI Chat Completions & Gemini SSE (and untyped chunks)
+        _ => {
+            if let Some(choices) = value.get("choices").and_then(Value::as_array) {
+                return choices.iter().any(|choice| {
+                    let Some(delta) = choice.get("delta") else {
+                        return false;
+                    };
+                    json_value_non_empty(delta.get("role"))
+                        || json_value_non_empty(delta.get("content"))
+                        || json_value_non_empty(delta.get("refusal"))
+                        || json_value_non_empty(delta.get("reasoning_content"))
+                        || json_value_non_empty(delta.get("reasoning"))
+                        || json_value_non_empty(delta.get("tool_calls"))
+                        || json_value_non_empty(delta.get("function_call"))
+                });
+            }
+            if let Some(candidates) = value.get("candidates").and_then(Value::as_array) {
+                return candidates.iter().any(|candidate| {
+                    candidate
+                        .pointer("/content/parts")
+                        .and_then(Value::as_array)
+                        .is_some_and(|parts| {
+                            parts.iter().any(|part| {
+                                json_value_non_empty(part.get("text"))
+                                    || json_value_non_empty(part.get("functionCall"))
+                            })
+                        })
+                });
+            }
+            false
+        }
+    }
+}
+
+struct SseUsageFinishGuard {
+    collector: Option<SseUsageCollector>,
+}
+
+impl SseUsageFinishGuard {
+    fn new(collector: SseUsageCollector) -> Self {
+        Self {
+            collector: Some(collector),
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.collector = None;
+    }
+}
+
+impl Drop for SseUsageFinishGuard {
+    fn drop(&mut self) {
+        if let Some(collector) = self.collector.take() {
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                handle.spawn(async move {
+                    collector.finish().await;
+                });
+            } else {
+                log::warn!("SSE 用量收尾保护触发时 Tokio runtime 不可用，跳过异步 finish");
+            }
+        }
+    }
+}
+
+// ============================================================================
+// 内部辅助函数
+// ============================================================================
+
+/// 创建使用量收集器
+pub(crate) fn create_usage_collector(
+    ctx: &RequestContext,
+    state: &ProxyState,
+    status_code: u16,
+    parser_config: &UsageParserConfig,
+) -> Option<SseUsageCollector> {
+    let logging_enabled = state
+        .config
+        .try_read()
+        .map(|c| c.enable_logging)
+        .unwrap_or(true);
+    if !logging_enabled {
+        return None;
+    }
+
+    let state = state.clone();
+    let provider_id = ctx.provider.id.clone();
+    let multiplier = crate::provider::billing_multiplier(&ctx.provider);
+    let request_model = ctx.request_model.clone();
+    // 流式事件缺失模型名时的归因兜底：映射后的出站模型（路由接管真值）优先，
+    // 其次才是客户端请求别名
+    let fallback_model = ctx
+        .outbound_model
+        .clone()
+        .unwrap_or_else(|| ctx.request_model.clone());
+    let app_type_str = ctx.app_type_str;
+    let tag = ctx.tag;
+    let start_time = ctx.start_time;
+    let stream_parser = parser_config.stream_parser;
+    let model_extractor = parser_config.model_extractor;
+    let session_id = ctx.session_id.clone();
+
+    Some(SseUsageCollector::new(
+        start_time,
+        parser_config.stream_event_filter,
+        move |events, first_token_ms| {
+            if let Some(usage) = stream_parser(&events) {
+                let model = model_extractor(&events, &fallback_model);
+                let latency_ms = start_time.elapsed().as_millis() as u64;
+
+                let state = state.clone();
+                let provider_id = provider_id.clone();
+                let session_id = session_id.clone();
+                let request_model = request_model.clone();
+                let outbound_model = fallback_model.clone();
+
+                tokio::spawn(async move {
+                    log_usage_internal(
+                        &state,
+                        &provider_id,
+                        multiplier,
+                        app_type_str,
+                        &model,
+                        &request_model,
+                        &outbound_model,
+                        usage,
+                        latency_ms,
+                        first_token_ms,
+                        true, // is_streaming
+                        status_code,
+                        Some(session_id),
+                    )
+                    .await;
+                });
+            } else {
+                let model = model_extractor(&events, &fallback_model);
+                let latency_ms = start_time.elapsed().as_millis() as u64;
+                let state = state.clone();
+                let provider_id = provider_id.clone();
+                let session_id = session_id.clone();
+                let request_model = request_model.clone();
+                let outbound_model = fallback_model.clone();
+
+                tokio::spawn(async move {
+                    log_usage_internal(
+                        &state,
+                        &provider_id,
+                        multiplier,
+                        app_type_str,
+                        &model,
+                        &request_model,
+                        &outbound_model,
+                        TokenUsage::default(),
+                        latency_ms,
+                        first_token_ms,
+                        true, // is_streaming
+                        status_code,
+                        Some(session_id),
+                    )
+                    .await;
+                });
+                log::debug!("[{tag}] 流式响应缺少 usage 统计，跳过消费记录");
+            }
+        },
+    ))
+}
+
+/// 异步记录使用量
+fn spawn_log_usage(
+    state: &ProxyState,
+    ctx: &RequestContext,
+    usage: TokenUsage,
+    model: &str,
+    request_model: &str,
+    status_code: u16,
+    is_streaming: bool,
+) {
+    // Check enable_logging before spawning the log task
+    if let Ok(config) = state.config.try_read() {
+        if !config.enable_logging {
+            return;
+        }
+    }
+
+    let state = state.clone();
+    let provider_id = ctx.provider.id.clone();
+    let multiplier = crate::provider::billing_multiplier(&ctx.provider);
+    let app_type_str = ctx.app_type_str.to_string();
+    let model = model.to_string();
+    let request_model = request_model.to_string();
+    // 「按请求计价」模式的锚点：映射后的出站模型，无映射时等于 request_model
+    let outbound_model = ctx
+        .outbound_model
+        .clone()
+        .unwrap_or_else(|| ctx.request_model.clone());
+    let latency_ms = ctx.latency_ms();
+    let session_id = ctx.session_id.clone();
+
+    tokio::spawn(async move {
+        log_usage_internal(
+            &state,
+            &provider_id,
+            multiplier,
+            &app_type_str,
+            &model,
+            &request_model,
+            &outbound_model,
+            usage,
+            latency_ms,
+            None,
+            is_streaming,
+            status_code,
+            Some(session_id),
+        )
+        .await;
+    });
+}
+
+pub(crate) fn usage_logging_enabled(state: &ProxyState) -> bool {
+    state
+        .config
+        .try_read()
+        .map(|config| config.enable_logging)
+        .unwrap_or(true)
+}
+
+/// 内部使用量记录函数
+///
+/// `outbound_model` 是「按请求计价」模式的锚点：实际发往上游的模型
+/// （路由接管映射后的真值，无映射时等于 request_model）。该模式的语义是
+/// 「按代理发出的请求计价、不信任上游回显」，接管场景下发出的请求模型是
+/// 映射后的 Y 而非客户端别名 X，按 X 计价会用错定价表行。
+#[allow(clippy::too_many_arguments)]
+async fn log_usage_internal(
+    state: &ProxyState,
+    provider_id: &str,
+    multiplier: rust_decimal::Decimal,
+    app_type: &str,
+    model: &str,
+    request_model: &str,
+    outbound_model: &str,
+    usage: TokenUsage,
+    latency_ms: u64,
+    first_token_ms: Option<u64>,
+    is_streaming: bool,
+    status_code: u16,
+    session_id: Option<String>,
+) {
+    use super::usage::logger::UsageLogger;
+
+    let dedup_scope = super::usage::parser::dedup_scope_for_app(app_type, provider_id);
+    let request_id = usage.dedup_request_id(dedup_scope);
+
+    log::debug!(
+        "[{app_type}] 记录请求日志: id={request_id}, provider={provider_id}, model={model}, streaming={is_streaming}, status={status_code}, latency_ms={latency_ms}, first_token_ms={first_token_ms:?}, session={}, input={}, output={}, cache_read={}, cache_creation={}",
+        session_id.as_deref().unwrap_or("none"),
+        usage.input_tokens,
+        usage.output_tokens,
+        usage.cache_read_tokens,
+        usage.cache_creation_tokens
+    );
+
+    // #7818：使用量写入要拿 Database 的单把 std::sync::Mutex<Connection> 并做
+    // 磁盘 IO，同步执行会卡住 tokio worker，移到阻塞线程池执行。计费模式
+    // 读取走同一把锁，一并移入。
+    let db = state.db.clone();
+    let provider_id = provider_id.to_string();
+    let app_type = app_type.to_string();
+    let model = model.to_string();
+    let request_model = request_model.to_string();
+    let outbound_model = outbound_model.to_string();
+    let write = tokio::task::spawn_blocking(move || {
+        let logger = UsageLogger::new(&db);
+        let pricing_model_source = logger.resolve_pricing_model_source(&app_type);
+        let pricing_model = if pricing_model_source == PRICING_SOURCE_REQUEST {
+            outbound_model
+        } else {
+            model.clone()
+        };
+        logger.log_with_calculation(
+            request_id,
+            provider_id,
+            multiplier,
+            app_type,
+            model,
+            request_model,
+            pricing_model,
+            usage,
+            latency_ms,
+            first_token_ms,
+            status_code,
+            session_id,
+            None, // provider_type
+            is_streaming,
+        )
+    });
+    if let Err(e) = write.await.unwrap_or_else(|e| {
+        Err(crate::error::AppError::Database(format!(
+            "usage 记录任务失败: {e}"
+        )))
+    }) {
+        log::warn!("[USG-001] 记录使用量失败: {e}");
+    }
+}
+
+/// Observe semantic completion of a compaction stream alongside usage collection.
 #[derive(Default)]
 struct SuccessTerminalTracker {
     failed: bool,
@@ -539,6 +1191,7 @@ fn responses_have_summary(value: &Value) -> bool {
 async fn inspect_sse_event_block(
     tag: &'static str,
     event_text: &str,
+    collector: &Option<SseUsageCollector>,
     terminal_hook: &mut Option<crate::proxy::hyper_client::SuccessTerminalHook>,
     terminal_tracker: &mut SuccessTerminalTracker,
 ) {
@@ -569,9 +1222,22 @@ async fn inspect_sse_event_block(
         joined_owned = data_lines.join("\n");
         &joined_owned
     };
+    if let Some(c) = collector {
+        c.observe_data(event_name, data);
+    }
     if data.trim() != "[DONE]" {
+        let collected = match collector {
+            Some(c) if c.should_collect(data) => match serde_json::from_str::<Value>(data) {
+                Ok(json_value) => {
+                    c.push(json_value).await;
+                    true
+                }
+                Err(_) => false,
+            },
+            _ => false,
+        };
         log::trace!(
-            "[{tag}] <<< SSE data: bytes={} (content omitted)",
+            "[{tag}] <<< SSE data: bytes={}, usage_collected={collected} (content omitted)",
             data.len()
         );
     } else {
@@ -583,6 +1249,7 @@ async fn inspect_sse_event_block(
 pub(crate) fn create_logged_passthrough_stream_with_terminal_hook(
     stream: impl Stream<Item = Result<Bytes, std::io::Error>> + Send + 'static,
     tag: &'static str,
+    usage_collector: Option<SseUsageCollector>,
     timeout_config: StreamingTimeoutConfig,
     connection_guard: Option<ActiveConnectionGuard>,
     terminal_hook: Option<crate::proxy::hyper_client::SuccessTerminalHook>,
@@ -590,6 +1257,7 @@ pub(crate) fn create_logged_passthrough_stream_with_terminal_hook(
     create_logged_passthrough_stream_with_model_rewrite(
         stream,
         tag,
+        usage_collector,
         timeout_config,
         connection_guard,
         terminal_hook,
@@ -601,6 +1269,7 @@ pub(crate) fn create_logged_passthrough_stream_with_terminal_hook(
 pub(crate) fn create_logged_passthrough_stream_with_model_rewrite(
     stream: impl Stream<Item = Result<Bytes, std::io::Error>> + Send + 'static,
     tag: &'static str,
+    usage_collector: Option<SseUsageCollector>,
     timeout_config: StreamingTimeoutConfig,
     connection_guard: Option<ActiveConnectionGuard>,
     terminal_hook: Option<crate::proxy::hyper_client::SuccessTerminalHook>,
@@ -609,6 +1278,7 @@ pub(crate) fn create_logged_passthrough_stream_with_model_rewrite(
     create_logged_passthrough_stream_with_max_pending_bytes(
         stream,
         tag,
+        usage_collector,
         timeout_config,
         connection_guard,
         terminal_hook,
@@ -621,6 +1291,7 @@ pub(crate) fn create_logged_passthrough_stream_with_model_rewrite(
 fn create_logged_passthrough_stream_with_max_pending_bytes(
     stream: impl Stream<Item = Result<Bytes, std::io::Error>> + Send + 'static,
     tag: &'static str,
+    usage_collector: Option<SseUsageCollector>,
     timeout_config: StreamingTimeoutConfig,
     connection_guard: Option<ActiveConnectionGuard>,
     terminal_hook: Option<crate::proxy::hyper_client::SuccessTerminalHook>,
@@ -630,14 +1301,16 @@ fn create_logged_passthrough_stream_with_max_pending_bytes(
     async_stream::stream! {
         let _conn_guard = connection_guard;
         let mut sse = SseBuffer::with_max_pending_bytes(max_pending_sse_bytes);
+        let mut collector = usage_collector;
         let mut terminal_hook = terminal_hook;
         let mut terminal_tracker = SuccessTerminalTracker::default();
+        let mut finish_guard = collector.clone().map(SseUsageFinishGuard::new);
         let force_model = force_response_model
             .map(|m| m.trim().to_string())
             .filter(|m| !m.is_empty() && !m.eq_ignore_ascii_case("unknown"));
         let mut rewrite_active = force_model.is_some();
         let inspect_sse_events =
-            terminal_hook.is_some() || log::log_enabled!(log::Level::Debug);
+            collector.is_some() || terminal_hook.is_some() || log::log_enabled!(log::Level::Debug);
         let mut sse_overflow_warned = false;
         let mut is_first_chunk = true;
 
@@ -704,6 +1377,7 @@ fn create_logged_passthrough_stream_with_max_pending_bytes(
                             inspect_sse_event_block(
                                 tag,
                                 &event_text,
+                                &collector,
                                 &mut terminal_hook,
                                 &mut terminal_tracker,
                             )
@@ -741,6 +1415,7 @@ fn create_logged_passthrough_stream_with_max_pending_bytes(
                                         inspect_sse_event_block(
                                             tag,
                                             &event_text,
+                                            &collector,
                                             &mut terminal_hook,
                                             &mut terminal_tracker,
                                         )
@@ -766,6 +1441,7 @@ fn create_logged_passthrough_stream_with_max_pending_bytes(
                                 inspect_sse_event_block(
                                     tag,
                                     &event_text,
+                                    &collector,
                                     &mut terminal_hook,
                                     &mut terminal_tracker,
                                 )
@@ -835,6 +1511,13 @@ fn create_logged_passthrough_stream_with_max_pending_bytes(
                 }
             }
         }
+
+        if let Some(c) = collector.take() {
+            c.finish().await;
+        }
+        if let Some(guard) = &mut finish_guard {
+            guard.disarm();
+        }
     }
 }
 
@@ -890,7 +1573,478 @@ fn format_headers(headers: &HeaderMap) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::app_config::AppType;
+    use crate::database::Database;
+    use crate::error::AppError;
+    use crate::provider::ProviderMeta;
+    use rust_decimal::Decimal;
+    use std::str::FromStr;
     use std::sync::Arc;
+
+    #[tokio::test]
+    async fn billing_multiplier_request_snapshot_survives_provider_change_and_delete(
+    ) -> Result<(), AppError> {
+        let db = Arc::new(Database::memory()?);
+        seed_pricing(&db)?;
+        insert_provider(
+            &db,
+            "snapshot",
+            "claude",
+            ProviderMeta {
+                billing_multiplier: Some("0.5".into()),
+                ..Default::default()
+            },
+        )?;
+        let selected = db
+            .get_provider_by_id("snapshot", &crate::app_config::AppType::Claude)?
+            .unwrap();
+        let multiplier = crate::provider::billing_multiplier(&selected);
+        let state = build_state(db.clone());
+        for (index, mutation) in [
+            "UPDATE providers SET meta='{}' WHERE id='snapshot'",
+            "DELETE FROM providers WHERE id='snapshot'",
+        ]
+        .iter()
+        .enumerate()
+        {
+            {
+                let conn = crate::database::lock_conn!(db.conn);
+                conn.execute(mutation, [])?;
+            }
+            log_usage_internal(
+                &state,
+                "snapshot",
+                multiplier,
+                "claude",
+                "resp-model",
+                "resp-model",
+                "resp-model",
+                TokenUsage {
+                    input_tokens: 1000000,
+                    message_id: Some(format!("snapshot-{index}")),
+                    ..Default::default()
+                },
+                1,
+                None,
+                index == 1,
+                200,
+                None,
+            )
+            .await;
+        }
+        let conn = crate::database::lock_conn!(db.conn);
+        let rows: i64 = conn.query_row("SELECT COUNT(*) FROM proxy_request_logs WHERE provider_id='snapshot' AND cost_multiplier='0.5' AND CAST(total_cost_usd AS REAL)=0.5", [], |r| r.get(0))?;
+        assert_eq!(rows, 2);
+        Ok(())
+    }
+
+    #[test]
+    fn sse_data_starts_output_skips_metadata_events() {
+        // Common empty / keepalive / non-JSON payloads
+        assert!(!sse_data_starts_output(Some("ping"), r#"{"type":"ping"}"#));
+        assert!(!sse_data_starts_output(
+            Some("keepalive"),
+            r#"{"type":"keepalive"}"#
+        ));
+        assert!(!sse_data_starts_output(None, "[DONE]"));
+        assert!(!sse_data_starts_output(None, "  "));
+        assert!(!sse_data_starts_output(None, "not-json"));
+
+        // Anthropic Messages API: skip lifecycle/empty shells, trigger on real content/thinking/tool starts
+        assert!(!sse_data_starts_output(
+            Some("message_start"),
+            r#"{"type":"message_start","message":{"id":"msg_1","content":[]}}"#
+        ));
+        assert!(!sse_data_starts_output(
+            Some("content_block_start"),
+            r#"{"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}"#
+        ));
+        assert!(!sse_data_starts_output(
+            Some("content_block_delta"),
+            r#"{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":""}}"#
+        ));
+        assert!(!sse_data_starts_output(
+            Some("content_block_delta"),
+            r#"{"type":"content_block_delta","index":0,"delta":{"type":"signature_delta","signature":"sig"}}"#
+        ));
+        assert!(!sse_data_starts_output(
+            Some("message_delta"),
+            r#"{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":10}}"#
+        ));
+        assert!(!sse_data_starts_output(
+            Some("message_stop"),
+            r#"{"type":"message_stop"}"#
+        ));
+        assert!(sse_data_starts_output(
+            Some("content_block_delta"),
+            r#"{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"hi"}}"#
+        ));
+        assert!(sse_data_starts_output(
+            Some("content_block_delta"),
+            r#"{"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"hmm"}}"#
+        ));
+        assert!(sse_data_starts_output(
+            Some("content_block_delta"),
+            r#"{"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{\"a\":"}}"#
+        ));
+        assert!(sse_data_starts_output(
+            Some("content_block_start"),
+            r#"{"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"t1","name":"ls"}}"#
+        ));
+        assert!(sse_data_starts_output(
+            Some("content_block_start"),
+            r#"{"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":""}}"#
+        ));
+        assert!(sse_data_starts_output(
+            Some("content_block_start"),
+            r#"{"type":"content_block_start","index":0,"content_block":{"type":"redacted_thinking","data":"abc"}}"#
+        ));
+
+        // OpenAI Responses API: skip created/in_progress/message shell/content_part.added/completed
+        assert!(!sse_data_starts_output(
+            Some("response.created"),
+            r#"{"type":"response.created"}"#
+        ));
+        assert!(!sse_data_starts_output(
+            None,
+            r#"{"type":"response.in_progress","response":{}}"#
+        ));
+        assert!(!sse_data_starts_output(
+            Some("response.output_item.added"),
+            r#"{"type":"response.output_item.added","item":{"type":"message","role":"assistant","content":[]}}"#
+        ));
+        assert!(!sse_data_starts_output(
+            Some("response.content_part.added"),
+            r#"{"type":"response.content_part.added","part":{"type":"output_text","text":""}}"#
+        ));
+        assert!(!sse_data_starts_output(
+            Some("response.output_text.delta"),
+            r#"{"type":"response.output_text.delta","delta":""}"#
+        ));
+        assert!(!sse_data_starts_output(
+            Some("response.completed"),
+            r#"{"type":"response.completed","response":{"usage":{"output_tokens":5}}}"#
+        ));
+        assert!(!sse_data_starts_output(
+            Some("response.failed"),
+            r#"{"type":"response.failed","response":{"error":{"message":"boom"}}}"#
+        ));
+        assert!(sse_data_starts_output(
+            Some("response.output_text.delta"),
+            r#"{"type":"response.output_text.delta","delta":"hi"}"#
+        ));
+        assert!(sse_data_starts_output(
+            Some("response.reasoning_text.delta"),
+            r#"{"type":"response.reasoning_text.delta","delta":"step"}"#
+        ));
+        assert!(sse_data_starts_output(
+            Some("response.reasoning.delta"),
+            r#"{"type":"response.reasoning.delta","delta":"step"}"#
+        ));
+        assert!(sse_data_starts_output(
+            Some("response.function_call_arguments.delta"),
+            r#"{"type":"response.function_call_arguments.delta","delta":"{"}"#
+        ));
+        assert!(sse_data_starts_output(
+            Some("response.output_item.added"),
+            r#"{"type":"response.output_item.added","item":{"type":"reasoning","id":"rs_1"}}"#
+        ));
+        assert!(sse_data_starts_output(
+            Some("response.output_item.added"),
+            r#"{"type":"response.output_item.added","item":{"type":"function_call","id":"fc_1"}}"#
+        ));
+
+        // OpenAI Chat Completions API: skip empty choices / usage-only / empty delta chunks,
+        // while keeping `delta.role` so hidden-reasoning models don't drop reasoning time (#9858).
+        assert!(!sse_data_starts_output(
+            None,
+            r#"{"choices":[],"usage":{"prompt_tokens":10,"completion_tokens":20}}"#
+        ));
+        assert!(!sse_data_starts_output(
+            None,
+            r#"{"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}"#
+        ));
+        assert!(sse_data_starts_output(
+            None,
+            r#"{"choices":[{"index":0,"delta":{"role":"assistant","content":""}}]}"#
+        ));
+        assert!(sse_data_starts_output(
+            None,
+            r#"{"choices":[{"delta":{"content":"hi"}}]}"#
+        ));
+        assert!(sse_data_starts_output(
+            None,
+            r#"{"choices":[{"delta":{"reasoning_content":"think"}}]}"#
+        ));
+        assert!(sse_data_starts_output(
+            None,
+            r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c1"}]}}]}"#
+        ));
+
+        // Gemini API: skip empty candidates/parts/usage-only chunks, trigger on text or functionCall
+        assert!(!sse_data_starts_output(
+            None,
+            r#"{"candidates":[{"content":{"parts":[]}}]}"#
+        ));
+        assert!(!sse_data_starts_output(
+            None,
+            r#"{"candidates":[{"content":{"parts":[{"text":""}]}}]}"#
+        ));
+        assert!(!sse_data_starts_output(
+            None,
+            r#"{"usageMetadata":{"promptTokenCount":10,"totalTokenCount":20}}"#
+        ));
+        assert!(sse_data_starts_output(
+            None,
+            r#"{"candidates":[{"content":{"parts":[{"text":"hi"}]}}]}"#
+        ));
+        assert!(sse_data_starts_output(
+            None,
+            r#"{"candidates":[{"content":{"parts":[{"thought":true,"text":"hmm"}]}}]}"#
+        ));
+        assert!(sse_data_starts_output(
+            None,
+            r#"{"candidates":[{"content":{"parts":[{"functionCall":{"name":"ls","args":{}}}]}}]}"#
+        ));
+    }
+
+    /// 回归：Anthropic 流式响应在 `message_start` 后可能先经历模型思考/排队延迟才发出首个内容块，
+    /// `first_token_ms` 必须落在首个真实内容事件上，不能提前记在 `message_start`。
+    #[tokio::test]
+    async fn first_token_ms_skips_anthropic_message_start_and_empty_text_block() {
+        let start = std::time::Instant::now();
+        let recorded = Arc::new(std::sync::Mutex::new(None));
+        let recorded_in_cb = recorded.clone();
+        let collector = SseUsageCollector::new(
+            start,
+            Some(super::super::handler_config::claude_stream_usage_event_filter),
+            move |_events, first_token_ms| {
+                *recorded_in_cb.lock().unwrap() =
+                    Some((first_token_ms, start.elapsed().as_millis() as u64));
+            },
+        );
+
+        let upstream = async_stream::stream! {
+            yield Ok::<_, std::io::Error>(Bytes::from(
+                "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_1\",\"content\":[],\"usage\":{\"input_tokens\":10,\"output_tokens\":0}}}\n\n",
+            ));
+            yield Ok(Bytes::from(
+                "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n",
+            ));
+            tokio::time::sleep(Duration::from_millis(60)).await;
+            yield Ok(Bytes::from(
+                "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"hello\"}}\n\n",
+            ));
+            tokio::time::sleep(Duration::from_millis(60)).await;
+            yield Ok(Bytes::from(
+                "event: message_delta\ndata: {\"type\":\"message_delta\",\"usage\":{\"output_tokens\":120}}\n\n",
+            ));
+        };
+        let stream = create_logged_passthrough_stream_with_terminal_hook(
+            upstream,
+            "test",
+            Some(collector),
+            StreamingTimeoutConfig {
+                first_byte_timeout: 0,
+                idle_timeout: 0,
+            },
+            None,
+            None,
+        );
+        futures::pin_mut!(stream);
+        while stream.next().await.is_some() {}
+
+        let (first_token_ms, latency_ms) = recorded.lock().unwrap().expect("collector finished");
+        let first_token_ms = first_token_ms.expect("first output recorded");
+        assert!(
+            first_token_ms >= 50,
+            "expected first_token_ms after message_start delay, got {first_token_ms}"
+        );
+        assert!(
+            latency_ms >= first_token_ms + 50,
+            "first_token_ms={first_token_ms}, latency_ms={latency_ms}"
+        );
+    }
+
+    /// 隐藏推理的耗时：上游先发一个不带内容的开头，过 80ms 才开始吐正文。
+    const HIDDEN_REASONING_MS: u64 = 80;
+
+    /// 把（已经转换过的）流交给收集器跑完，返回记下的 first_token_ms。
+    async fn first_token_through(
+        stream: impl futures::Stream<Item = Result<Bytes, std::io::Error>> + Send + 'static,
+        converted_stream: bool,
+    ) -> u64 {
+        let start = std::time::Instant::now();
+        let recorded = Arc::new(std::sync::Mutex::new(None));
+        let recorded_in_cb = recorded.clone();
+        let callback = move |_events, first_token_ms| {
+            *recorded_in_cb.lock().unwrap() = Some(first_token_ms);
+        };
+        let collector = if converted_stream {
+            SseUsageCollector::new_for_converted_stream(start, None, callback)
+        } else {
+            SseUsageCollector::new(start, None, callback)
+        };
+        let stream = create_logged_passthrough_stream_with_terminal_hook(
+            stream,
+            "test",
+            Some(collector),
+            StreamingTimeoutConfig {
+                first_byte_timeout: 0,
+                idle_timeout: 0,
+            },
+            None,
+            None,
+        );
+        futures::pin_mut!(stream);
+        while stream.next().await.is_some() {}
+        let recorded = *recorded.lock().unwrap();
+        recorded
+            .expect("collector finished")
+            .expect("first output recorded")
+    }
+
+    fn chat_hidden_reasoning_upstream(
+    ) -> impl futures::Stream<Item = Result<Bytes, std::io::Error>> + Send + 'static {
+        async_stream::stream! {
+            yield Ok::<_, std::io::Error>(Bytes::from(
+                "data: {\"id\":\"c1\",\"model\":\"m\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"\"}}]}\n\n",
+            ));
+            tokio::time::sleep(Duration::from_millis(HIDDEN_REASONING_MS)).await;
+            yield Ok(Bytes::from(
+                "data: {\"id\":\"c1\",\"model\":\"m\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"hello\"}}]}\n\n",
+            ));
+            yield Ok(Bytes::from(
+                "data: {\"id\":\"c1\",\"model\":\"m\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":300,\"completion_tokens_details\":{\"reasoning_tokens\":250}}}\n\n",
+            ));
+            yield Ok(Bytes::from("data: [DONE]\n\n"));
+        }
+    }
+
+    /// 回归：Claude Code 接 OpenAI Chat 上游、隐藏推理时，转换层要等正文才合成内容帧。
+    /// 按内容帧算首字会把推理时间扣出生成窗口（分子却含推理 token），转换流必须
+    /// 从第一个非元数据事件算。
+    #[tokio::test]
+    async fn converted_chat_to_anthropic_keeps_hidden_reasoning_in_generation_window() {
+        let converted = first_token_through(
+            super::super::providers::streaming::create_anthropic_sse_stream(
+                chat_hidden_reasoning_upstream(),
+            ),
+            true,
+        )
+        .await;
+        assert!(
+            converted < HIDDEN_REASONING_MS,
+            "converted stream first_token_ms={converted}"
+        );
+        // 对照：同一条流按内容帧判，首字被推到正文开始
+        let semantic = first_token_through(
+            super::super::providers::streaming::create_anthropic_sse_stream(
+                chat_hidden_reasoning_upstream(),
+            ),
+            false,
+        )
+        .await;
+        assert!(
+            semantic >= HIDDEN_REASONING_MS,
+            "semantic first_token_ms={semantic}"
+        );
+    }
+
+    /// 回归：Claude Code 接 OpenAI Responses 上游、推理条目不带 summary 时，转换层
+    /// 只在推理结束后才开 thinking 块；首字同样要从第一个非元数据事件算。
+    #[tokio::test]
+    async fn converted_responses_to_anthropic_keeps_hidden_reasoning_in_generation_window() {
+        let upstream = async_stream::stream! {
+            yield Ok::<_, std::io::Error>(Bytes::from(
+                "event: response.created\ndata: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_1\",\"model\":\"m\",\"status\":\"in_progress\",\"output\":[]}}\n\n",
+            ));
+            yield Ok(Bytes::from(
+                "event: response.output_item.added\ndata: {\"type\":\"response.output_item.added\",\"output_index\":0,\"item\":{\"id\":\"rs_1\",\"type\":\"reasoning\",\"summary\":[]}}\n\n",
+            ));
+            tokio::time::sleep(Duration::from_millis(HIDDEN_REASONING_MS)).await;
+            yield Ok(Bytes::from(
+                "event: response.output_item.done\ndata: {\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{\"id\":\"rs_1\",\"type\":\"reasoning\",\"summary\":[]}}\n\n",
+            ));
+            yield Ok(Bytes::from(
+                "event: response.output_item.added\ndata: {\"type\":\"response.output_item.added\",\"output_index\":1,\"item\":{\"id\":\"msg_1\",\"type\":\"message\",\"role\":\"assistant\",\"content\":[]}}\n\n",
+            ));
+            yield Ok(Bytes::from(
+                "event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"item_id\":\"msg_1\",\"output_index\":1,\"content_index\":0,\"delta\":\"hello\"}\n\n",
+            ));
+            yield Ok(Bytes::from(
+                "event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_1\",\"model\":\"m\",\"status\":\"completed\",\"output\":[],\"usage\":{\"input_tokens\":10,\"output_tokens\":300,\"output_tokens_details\":{\"reasoning_tokens\":250}}}}\n\n",
+            ));
+        };
+        let converted = first_token_through(
+            super::super::providers::streaming_responses::create_anthropic_sse_stream_from_responses_with_web_search_options(
+                upstream, None, None,
+            ),
+            true,
+        )
+        .await;
+        assert!(
+            converted < HIDDEN_REASONING_MS,
+            "converted stream first_token_ms={converted}"
+        );
+    }
+
+    /// 回归：上游 response.created 不带 usage 时，首个被 usage 过滤器收下的是
+    /// 结尾的 completed；首 token 时间必须仍落在首个输出事件上。
+    #[tokio::test]
+    async fn first_token_ms_tracks_first_output_not_first_usage_event() {
+        let start = std::time::Instant::now();
+        let recorded = Arc::new(std::sync::Mutex::new(None));
+        let recorded_in_cb = recorded.clone();
+        let collector = SseUsageCollector::new(
+            start,
+            Some(super::super::handler_config::codex_stream_usage_event_filter),
+            move |events, first_token_ms| {
+                *recorded_in_cb.lock().unwrap() = Some((
+                    events.len(),
+                    first_token_ms,
+                    start.elapsed().as_millis() as u64,
+                ));
+            },
+        );
+
+        let upstream = async_stream::stream! {
+            yield Ok::<_, std::io::Error>(Bytes::from(
+                "event: response.created\ndata: {\"type\":\"response.created\",\"response\":{}}\n\n",
+            ));
+            tokio::time::sleep(Duration::from_millis(60)).await;
+            yield Ok(Bytes::from(
+                "event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"hi\"}\n\n",
+            ));
+            tokio::time::sleep(Duration::from_millis(60)).await;
+            yield Ok(Bytes::from(
+                "event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"usage\":{\"input_tokens\":1,\"output_tokens\":2}}}\n\n",
+            ));
+        };
+        let stream = create_logged_passthrough_stream_with_terminal_hook(
+            upstream,
+            "test",
+            Some(collector),
+            StreamingTimeoutConfig {
+                first_byte_timeout: 0,
+                idle_timeout: 0,
+            },
+            None,
+            None,
+        );
+        futures::pin_mut!(stream);
+        while stream.next().await.is_some() {}
+
+        let (collected, first_token_ms, latency_ms) =
+            recorded.lock().unwrap().expect("collector finished");
+        assert_eq!(collected, 1, "only the completed event carries usage");
+        let first_token_ms = first_token_ms.expect("first output recorded");
+        assert!(first_token_ms >= 50, "first_token_ms={first_token_ms}");
+        assert!(
+            latency_ms >= first_token_ms + 50,
+            "first_token_ms={first_token_ms}, latency_ms={latency_ms}"
+        );
+    }
 
     #[test]
     fn format_headers_keeps_only_allowlisted_diagnostic_values() {
@@ -1080,14 +2234,347 @@ mod tests {
         );
     }
 
+    fn build_state(db: Arc<Database>) -> ProxyState {
+        ProxyState::for_test(db)
+    }
+
+    fn seed_pricing(db: &Database) -> Result<(), AppError> {
+        let conn = crate::database::lock_conn!(db.conn);
+        conn.execute(
+            "INSERT OR REPLACE INTO model_pricing (model_id, display_name, input_cost_per_million, output_cost_per_million)
+             VALUES (?1, ?2, ?3, ?4)",
+            rusqlite::params!["resp-model", "Resp Model", "1.0", "0"],
+        )
+        .map_err(|e| AppError::Database(e.to_string()))?;
+        conn.execute(
+            "INSERT OR REPLACE INTO model_pricing (model_id, display_name, input_cost_per_million, output_cost_per_million)
+             VALUES (?1, ?2, ?3, ?4)",
+            rusqlite::params!["req-model", "Req Model", "2.0", "0"],
+        )
+        .map_err(|e| AppError::Database(e.to_string()))?;
+        Ok(())
+    }
+
+    fn insert_provider(
+        db: &Database,
+        id: &str,
+        app_type: &str,
+        meta: ProviderMeta,
+    ) -> Result<(), AppError> {
+        let meta_json =
+            serde_json::to_string(&meta).map_err(|e| AppError::Database(e.to_string()))?;
+        let conn = crate::database::lock_conn!(db.conn);
+        conn.execute(
+            "INSERT INTO providers (id, app_type, name, settings_config, meta)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            rusqlite::params![id, app_type, "Test Provider", "{}", meta_json],
+        )
+        .map_err(|e| AppError::Database(e.to_string()))?;
+        Ok(())
+    }
+
     #[tokio::test]
-    async fn logged_passthrough_stream_keeps_client_bytes_after_overflow() {
+    async fn test_log_usage_ignores_legacy_multiplier_and_provider_overrides(
+    ) -> Result<(), AppError> {
+        let db = Arc::new(Database::memory()?);
+        let app_type = "claude";
+
+        db.set_pricing_model_source(&AppType::Claude, "response")
+            .await?;
+        seed_pricing(&db)?;
+        {
+            // 旧版写下的全局倍率仍留在列里，新版不再读取
+            let conn = crate::database::lock_conn!(db.conn);
+            conn.execute(
+                "UPDATE proxy_config SET default_cost_multiplier = '1.5' WHERE app_type = ?1",
+                [app_type],
+            )
+            .map_err(|e| AppError::Database(e.to_string()))?;
+        }
+
+        // 旧版的供应商级覆盖仍在 meta 里（给旧设备往返保留），新版不再读取
+        let meta = ProviderMeta {
+            cost_multiplier: Some("2".to_string()),
+            pricing_model_source: Some("request".to_string()),
+            ..ProviderMeta::default()
+        };
+        insert_provider(&db, "provider-1", app_type, meta)?;
+
+        let state = build_state(db.clone());
+        let usage = TokenUsage {
+            input_tokens: 1_000_000,
+            output_tokens: 0,
+            cache_read_tokens: 0,
+            cache_creation_tokens: 0,
+            cache_creation_1h_tokens: 0,
+            model: None,
+            message_id: None,
+        };
+
+        log_usage_internal(
+            &state,
+            "provider-1",
+            rust_decimal::Decimal::ONE,
+            app_type,
+            "resp-model",
+            "req-model",
+            "req-model",
+            usage,
+            10,
+            None,
+            false,
+            200,
+            None,
+        )
+        .await;
+
+        let conn = crate::database::lock_conn!(db.conn);
+        let (total_cost, cost_multiplier): (String, String) = conn
+            .query_row(
+                "SELECT total_cost_usd, cost_multiplier
+                 FROM proxy_request_logs WHERE provider_id = ?1",
+                ["provider-1"],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .map_err(|e| AppError::Database(e.to_string()))?;
+
+        assert_eq!(Decimal::from_str(&cost_multiplier).unwrap(), Decimal::ONE);
+        // 按全局的「返回模型」计价：resp-model $1/M，不乘倍率
+        assert_eq!(
+            Decimal::from_str(&total_cost).unwrap(),
+            Decimal::from_str("1").unwrap()
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_request_pricing_mode_anchors_to_outbound_model() -> Result<(), AppError> {
+        let db = Arc::new(Database::memory()?);
+        let app_type = "claude";
+
+        db.set_pricing_model_source(&AppType::Claude, "request")
+            .await?;
+        seed_pricing(&db)?;
+        {
+            let conn = crate::database::lock_conn!(db.conn);
+            conn.execute(
+                "INSERT OR REPLACE INTO model_pricing (model_id, display_name, input_cost_per_million, output_cost_per_million)
+                 VALUES ('outbound-model', 'Outbound Model', '4.0', '0')",
+                [],
+            )
+            .map_err(|e| AppError::Database(e.to_string()))?;
+        }
+
+        insert_provider(&db, "provider-3", app_type, ProviderMeta::default())?;
+
+        let state = build_state(db.clone());
+        let usage = TokenUsage {
+            input_tokens: 1_000_000,
+            output_tokens: 0,
+            cache_read_tokens: 0,
+            cache_creation_tokens: 0,
+            cache_creation_1h_tokens: 0,
+            model: None,
+            message_id: None,
+        };
+
+        // 路由接管场景：客户端请求 req-model（$2/M），代理实际发出 outbound-model
+        // （$4/M），上游回显 resp-model。「按请求计价」必须锚定实际发出的模型。
+        log_usage_internal(
+            &state,
+            "provider-3",
+            rust_decimal::Decimal::ONE,
+            app_type,
+            "resp-model",
+            "req-model",
+            "outbound-model",
+            usage,
+            10,
+            None,
+            false,
+            200,
+            None,
+        )
+        .await;
+
+        let conn = crate::database::lock_conn!(db.conn);
+        let (model, request_model, total_cost): (String, String, String) = conn
+            .query_row(
+                "SELECT model, request_model, total_cost_usd
+                 FROM proxy_request_logs WHERE provider_id = ?1",
+                ["provider-3"],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .map_err(|e| AppError::Database(e.to_string()))?;
+
+        // model / request_model 列不受计价锚点影响
+        assert_eq!(model, "resp-model");
+        assert_eq!(request_model, "req-model");
+        // 按 outbound-model（$4/M）计价，而不是 req-model（$2/M）或 resp-model（$1/M）
+        assert_eq!(
+            Decimal::from_str(&total_cost).unwrap(),
+            Decimal::from_str("4").unwrap()
+        );
+        Ok(())
+    }
+
+    // #7818 回归闸门：使用量写入必须离开异步执行器线程。
+    // Database 全局只有单把 std::sync::Mutex<Connection>，先让专用线程占住
+    // 这把锁模拟慢盘/竞争。修复前，log_usage_internal 会在当前 tokio worker
+    // 上同步等锁，单线程（current_thread）运行时被整个卡死，下方的心跳
+    // sleep 只能在锁释放（约 500ms）后才会醒来；修复后写入走阻塞线程池，
+    // sleep 照常在 100ms 触发。
+    #[tokio::test]
+    async fn log_usage_write_does_not_block_the_async_runtime() -> Result<(), AppError> {
+        use std::thread;
+        use std::time::{Duration, Instant};
+
+        let db = Arc::new(Database::memory()?);
+        let app_type = "claude";
+
+        db.set_pricing_model_source(&AppType::Claude, "response")
+            .await?;
+        seed_pricing(&db)?;
+        insert_provider(&db, "provider-busy", app_type, ProviderMeta::default())?;
+
+        let state = build_state(db.clone());
+        let usage = TokenUsage {
+            input_tokens: 1_000_000,
+            output_tokens: 0,
+            cache_read_tokens: 0,
+            cache_creation_tokens: 0,
+            cache_creation_1h_tokens: 0,
+            model: None,
+            message_id: None,
+        };
+
+        let (locked_tx, locked_rx) = std::sync::mpsc::channel();
+        let blocker_db = db.clone();
+        let blocker = thread::spawn(move || {
+            let _guard = blocker_db.conn.lock().expect("占锁失败");
+            locked_tx.send(()).expect("通知占锁失败");
+            // 无论被测代码走哪条路径都定时释放，测试不会挂死
+            thread::sleep(Duration::from_millis(500));
+        });
+        locked_rx.recv().expect("接收占锁通知失败");
+
+        let writer = tokio::spawn(async move {
+            log_usage_internal(
+                &state,
+                "provider-busy",
+                rust_decimal::Decimal::ONE,
+                app_type,
+                "resp-model",
+                "req-model",
+                "req-model",
+                usage,
+                10,
+                None,
+                false,
+                200,
+                None,
+            )
+            .await;
+        });
+
+        let start = Instant::now();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let heartbeat = start.elapsed();
+        blocker.join().expect("占锁线程 panic");
+        writer.await.expect("使用量写入任务 panic");
+
+        assert!(
+            heartbeat < Duration::from_millis(300),
+            "使用量写入阻塞了异步执行器 {heartbeat:?}（应移到阻塞线程池执行）"
+        );
+
+        // 锁释放后记录最终仍要落库
+        let conn = crate::database::lock_conn!(db.conn);
+        let count: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM proxy_request_logs WHERE provider_id = ?1",
+                ["provider-busy"],
+                |row| row.get(0),
+            )
+            .map_err(|e| AppError::Database(e.to_string()))?;
+        assert_eq!(count, 1);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn sse_usage_collector_bounds_events_and_preserves_head_and_tail() {
+        let collected = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let collector = SseUsageCollector::new(std::time::Instant::now(), None, {
+            let collected = collected.clone();
+            move |events, _| {
+                *collected.lock().unwrap() = events;
+            }
+        });
+
+        let total = 1200usize;
+        collector
+            .push(serde_json::json!({
+                "type": "message_start",
+                "index": 0,
+                "message": {
+                    "id": "msg_1",
+                    "model": "claude-sonnet-4-5",
+                    "usage": { "input_tokens": 123 }
+                }
+            }))
+            .await;
+        for i in 1..(total - 1) {
+            collector
+                .push(serde_json::json!({
+                    "type": "content_block_delta",
+                    "index": i
+                }))
+                .await;
+        }
+        collector
+            .push(serde_json::json!({
+                "type": "message_delta",
+                "index": total - 1,
+                "usage": { "output_tokens": 45 }
+            }))
+            .await;
+
+        collector.finish().await;
+
+        let events = collected.lock().unwrap().clone();
+        assert_eq!(events.len(), MAX_HEAD_USAGE_EVENTS + MAX_TAIL_USAGE_EVENTS);
+        let retained_indices: Vec<usize> = events
+            .iter()
+            .map(|e| e["index"].as_u64().unwrap() as usize)
+            .collect();
+        let expected_head: Vec<usize> = (0..MAX_HEAD_USAGE_EVENTS).collect();
+        let expected_tail: Vec<usize> = ((total - MAX_TAIL_USAGE_EVENTS)..total).collect();
+        assert_eq!(&retained_indices[..MAX_HEAD_USAGE_EVENTS], expected_head);
+        assert_eq!(&retained_indices[MAX_HEAD_USAGE_EVENTS..], expected_tail);
+
+        let usage = TokenUsage::from_claude_stream_events(&events).expect("usage parsed");
+        assert_eq!(usage.input_tokens, 123);
+        assert_eq!(usage.output_tokens, 45);
+        assert_eq!(usage.model.as_deref(), Some("claude-sonnet-4-5"));
+        assert_eq!(usage.message_id.as_deref(), Some("msg_1"));
+    }
+
+    #[tokio::test]
+    async fn logged_passthrough_stream_keeps_client_bytes_and_resumes_after_overflow() {
         let head = Bytes::from("data: {\"type\":\"message_start\"}\n\n");
         let blob = "a".repeat(2048);
         let giant_event = Bytes::from(format!("data: {{\"blob\":\"{blob}\"}}\n\n"));
         let tail = Bytes::from("data: {\"type\":\"message_delta\"}\n\n");
         let done = Bytes::from("data: [DONE]\n\n");
         let expected_len = head.len() + giant_event.len() + tail.len() + done.len();
+
+        let collected = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let collector = SseUsageCollector::new(std::time::Instant::now(), None, {
+            let collected = collected.clone();
+            move |events, _| {
+                *collected.lock().unwrap() = events;
+            }
+        });
 
         let upstream = futures::stream::iter(vec![
             Ok::<_, std::io::Error>(head),
@@ -1098,6 +2585,7 @@ mod tests {
         let passthrough = create_logged_passthrough_stream_with_max_pending_bytes(
             upstream,
             "test",
+            Some(collector),
             StreamingTimeoutConfig {
                 first_byte_timeout: 0,
                 idle_timeout: 0,
@@ -1114,10 +2602,68 @@ mod tests {
         }
 
         assert_eq!(client_bytes, expected_len);
+        let events = collected.lock().unwrap().clone();
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[0]["type"], "message_start");
+        assert_eq!(events[1]["type"], "message_delta");
     }
 
     #[tokio::test]
-    async fn logged_passthrough_stream_rewrites_claude_model() {
+    async fn logged_passthrough_stream_collects_large_image_generation_completed_usage() {
+        use crate::proxy::handler_config::codex_stream_usage_event_filter;
+
+        let b64_image = "A".repeat(5 * 1024 * 1024);
+        let mut payload = String::with_capacity(5 * 1024 * 1024 + 256);
+        payload.push_str("event: image_generation.completed\n");
+        payload.push_str("data: {\"type\":\"image_generation.completed\",\"b64_json\":\"");
+        payload.push_str(&b64_image);
+        payload.push_str("\",\"usage\":{\"input_tokens\":120,\"output_tokens\":450}}\n\n");
+        let expected_len = payload.len();
+        let chunks: Vec<Result<Bytes, std::io::Error>> = payload
+            .as_bytes()
+            .chunks(64 * 1024)
+            .map(|chunk| Ok(Bytes::copy_from_slice(chunk)))
+            .collect();
+
+        let collected = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let collector = SseUsageCollector::new(
+            std::time::Instant::now(),
+            Some(codex_stream_usage_event_filter),
+            {
+                let collected = collected.clone();
+                move |events, _| {
+                    *collected.lock().unwrap() = events;
+                }
+            },
+        );
+
+        let passthrough = create_logged_passthrough_stream_with_terminal_hook(
+            futures::stream::iter(chunks),
+            "test",
+            Some(collector),
+            StreamingTimeoutConfig {
+                first_byte_timeout: 0,
+                idle_timeout: 0,
+            },
+            None,
+            None,
+        );
+        futures::pin_mut!(passthrough);
+        let mut client_bytes = 0usize;
+        while let Some(chunk) = passthrough.next().await {
+            client_bytes += chunk.expect("client passthrough chunk").len();
+        }
+
+        assert_eq!(client_bytes, expected_len);
+        let events = collected.lock().unwrap().clone();
+        assert_eq!(events.len(), 1);
+        let usage = TokenUsage::from_codex_stream_events_auto(&events).expect("usage parsed");
+        assert_eq!(usage.input_tokens, 120);
+        assert_eq!(usage.output_tokens, 450);
+    }
+
+    #[tokio::test]
+    async fn logged_passthrough_stream_rewrites_claude_model_after_usage_collection() {
         let sse = concat!(
             "event: message_start\n",
             "data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_1\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"grok-4.5-build-free\",\"content\":[],\"usage\":{\"input_tokens\":100,\"output_tokens\":1}}}\n\n",
@@ -1133,9 +2679,22 @@ mod tests {
             .map(|c| Ok(Bytes::copy_from_slice(c)))
             .collect();
 
+        let collected = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let collector = SseUsageCollector::new(
+            std::time::Instant::now(),
+            Some(crate::proxy::handler_config::claude_stream_usage_event_filter),
+            {
+                let collected = collected.clone();
+                move |events, _| {
+                    *collected.lock().unwrap() = events;
+                }
+            },
+        );
+
         let stream = create_logged_passthrough_stream_with_model_rewrite(
             futures::stream::iter(chunks),
             "Claude",
+            Some(collector),
             StreamingTimeoutConfig {
                 first_byte_timeout: 0,
                 idle_timeout: 0,
@@ -1155,6 +2714,13 @@ mod tests {
         assert!(emitted.contains("\"model\":\"claude-fable-5\""));
         assert!(!emitted.contains("grok-4.5-build-free"));
         assert!(emitted.contains("\"signature\":\"sig_keep\""));
+
+        // usage 收集器看到的仍是上游真实 model，计费与日志不受改写影响
+        let events = collected.lock().unwrap().clone();
+        let usage = TokenUsage::from_claude_stream_events(&events).expect("usage parsed");
+        assert_eq!(usage.model.as_deref(), Some("grok-4.5-build-free"));
+        assert_eq!(usage.input_tokens, 100);
+        assert_eq!(usage.output_tokens, 25);
     }
 
     #[tokio::test]
@@ -1168,6 +2734,7 @@ mod tests {
         use http_body_util::BodyExt;
 
         let state = ProxyState::for_test(Arc::new(Database::memory().unwrap()));
+        state.config.write().await.enable_logging = false;
         let request = serde_json::json!({ "model": "claude-fable-5", "stream": true });
         let ctx = RequestContext::new(
             &state,
@@ -1192,6 +2759,8 @@ mod tests {
         let resp = handle_streaming(
             ProxyResponse::buffered(http::StatusCode::OK, headers, Bytes::from(sse)),
             &ctx,
+            &state,
+            &crate::proxy::handler_config::CLAUDE_PARSER_CONFIG,
             None,
         )
         .await;
@@ -1209,6 +2778,8 @@ mod tests {
         let encoded_resp = handle_streaming(
             ProxyResponse::buffered(http::StatusCode::OK, encoded_headers, raw_encoded.clone()),
             &ctx,
+            &state,
+            &crate::proxy::handler_config::CLAUDE_PARSER_CONFIG,
             None,
         )
         .await;
@@ -1228,6 +2799,7 @@ mod tests {
         use http_body_util::BodyExt;
 
         let state = ProxyState::for_test(Arc::new(Database::memory().unwrap()));
+        state.config.write().await.enable_logging = false;
         let request = serde_json::json!({ "model": "claude-fable-5", "stream": false });
         let ctx = RequestContext::new(
             &state,
@@ -1264,6 +2836,8 @@ mod tests {
         let resp = handle_non_streaming(
             ProxyResponse::buffered(http::StatusCode::OK, headers, Bytes::from(body)),
             &ctx,
+            &state,
+            &crate::proxy::handler_config::CLAUDE_PARSER_CONFIG,
             None,
         )
         .await
@@ -1286,6 +2860,7 @@ mod tests {
         let stream = create_logged_passthrough_stream_with_model_rewrite(
             upstream,
             "Claude",
+            None,
             StreamingTimeoutConfig {
                 first_byte_timeout: 0,
                 idle_timeout: 0,
@@ -1335,6 +2910,7 @@ mod tests {
         let stream = create_logged_passthrough_stream_with_model_rewrite(
             futures::stream::iter(vec![Ok::<_, std::io::Error>(chunk1), Ok(chunk2)]),
             "Claude",
+            None,
             StreamingTimeoutConfig {
                 first_byte_timeout: 0,
                 idle_timeout: 0,

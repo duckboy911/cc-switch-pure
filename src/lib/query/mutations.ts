@@ -5,8 +5,14 @@ import { providersApi, settingsApi, type AppId } from "@/lib/api";
 import type { ProviderEditorSave, SwitchResult } from "@/lib/api/providers";
 import { parseLiveEditConflict } from "@/lib/errors/liveEditConflict";
 import type { Provider, Settings } from "@/types";
-import { extractErrorMessage } from "@/utils/errorUtils";
+import {
+  extractErrorMessage,
+  translatePiProviderMutationError,
+} from "@/utils/errorUtils";
 import { generateUUID } from "@/utils/uuid";
+import { appHas } from "@/config/appSpecs";
+import { invalidatePiProviderCaches } from "@/lib/query/pi";
+import { invalidateZcodeProviderCaches } from "@/hooks/useZcode";
 
 export const useAddProviderMutation = (appId: AppId) => {
   const queryClient = useQueryClient();
@@ -15,14 +21,24 @@ export const useAddProviderMutation = (appId: AppId) => {
   return useMutation({
     mutationFn: async (
       providerInput: Omit<Provider, "id"> & {
+        providerKey?: string;
         addToLive?: boolean;
         editorSave?: ProviderEditorSave;
       },
     ) => {
-      const { addToLive, editorSave, ...rest } = providerInput;
+      const { providerKey, addToLive, editorSave, ...rest } = providerInput;
+      let id: string;
+      if (appHas(appId, "additive")) {
+        if (!providerKey) {
+          throw new Error(`Provider key is required for ${appId}`);
+        }
+        id = providerKey;
+      } else {
+        id = generateUUID();
+      }
       const newProvider: Provider = {
         ...rest,
-        id: generateUUID(),
+        id,
         createdAt: Date.now(),
       };
 
@@ -31,6 +47,9 @@ export const useAddProviderMutation = (appId: AppId) => {
     },
     onSuccess: async () => {
       await queryClient.invalidateQueries({ queryKey: ["providers", appId] });
+      if (appId === "zcode") {
+        await invalidateZcodeProviderCaches(queryClient);
+      }
       toast.success(
         t("notifications.providerAdded", {
           defaultValue: "供应商已添加",
@@ -40,13 +59,24 @@ export const useAddProviderMutation = (appId: AppId) => {
     },
     onError: (error: Error) => {
       if (parseLiveEditConflict(error)) return;
-      const detail = extractErrorMessage(error) || t("common.unknown");
+      const rawDetail = extractErrorMessage(error);
+      const detail =
+        (appHas(appId, "piFamily")
+          ? translatePiProviderMutationError(rawDetail, t)
+          : "") ||
+        rawDetail ||
+        t("common.unknown");
       toast.error(
         t("notifications.addFailed", {
           defaultValue: "添加供应商失败: {{error}}",
           error: detail,
         }),
       );
+    },
+    onSettled: async () => {
+      if (appHas(appId, "piFamily")) {
+        await invalidatePiProviderCaches(queryClient, appId);
+      }
     },
   });
 };
@@ -70,6 +100,9 @@ export const useUpdateProviderMutation = (appId: AppId) => {
     },
     onSuccess: async () => {
       await queryClient.invalidateQueries({ queryKey: ["providers", appId] });
+      if (appId === "zcode") {
+        await invalidateZcodeProviderCaches(queryClient);
+      }
       toast.success(
         t("notifications.updateSuccess", {
           defaultValue: "供应商更新成功",
@@ -79,13 +112,24 @@ export const useUpdateProviderMutation = (appId: AppId) => {
     },
     onError: (error: Error) => {
       if (parseLiveEditConflict(error)) return;
-      const detail = extractErrorMessage(error) || t("common.unknown");
+      const rawDetail = extractErrorMessage(error);
+      const detail =
+        (appHas(appId, "piFamily")
+          ? translatePiProviderMutationError(rawDetail, t)
+          : "") ||
+        rawDetail ||
+        t("common.unknown");
       toast.error(
         t("notifications.updateFailed", {
           defaultValue: "更新供应商失败: {{error}}",
           error: detail,
         }),
       );
+    },
+    onSettled: async () => {
+      if (appHas(appId, "piFamily")) {
+        await invalidatePiProviderCaches(queryClient, appId);
+      }
     },
   });
 };
@@ -100,6 +144,9 @@ export const useDeleteProviderMutation = (appId: AppId) => {
     },
     onSuccess: async () => {
       await queryClient.invalidateQueries({ queryKey: ["providers", appId] });
+      if (appId === "zcode") {
+        await invalidateZcodeProviderCaches(queryClient);
+      }
       toast.success(
         t("notifications.deleteSuccess", {
           defaultValue: "供应商已删除",
@@ -108,13 +155,24 @@ export const useDeleteProviderMutation = (appId: AppId) => {
       );
     },
     onError: (error: Error) => {
-      const detail = extractErrorMessage(error) || t("common.unknown");
+      const rawDetail = extractErrorMessage(error);
+      const detail =
+        (appHas(appId, "piFamily")
+          ? translatePiProviderMutationError(rawDetail, t)
+          : "") ||
+        rawDetail ||
+        t("common.unknown");
       toast.error(
         t("notifications.deleteFailed", {
           defaultValue: "删除供应商失败: {{error}}",
           error: detail,
         }),
       );
+    },
+    onSettled: async () => {
+      if (appHas(appId, "piFamily")) {
+        await invalidatePiProviderCaches(queryClient, appId);
+      }
     },
   });
 };
@@ -129,9 +187,18 @@ export const useSwitchProviderMutation = (appId: AppId) => {
     },
     onSuccess: async () => {
       await queryClient.invalidateQueries({ queryKey: ["providers", appId] });
+      if (appId === "zcode") {
+        await invalidateZcodeProviderCaches(queryClient);
+      }
     },
     onError: (error: Error) => {
-      const detail = extractErrorMessage(error) || t("common.unknown");
+      const rawDetail = extractErrorMessage(error);
+      const detail =
+        (appHas(appId, "piFamily")
+          ? translatePiProviderMutationError(rawDetail, t)
+          : "") ||
+        rawDetail ||
+        t("common.unknown");
       toast.error(
         t("notifications.switchFailedTitle", { defaultValue: "切换失败" }),
         {
@@ -148,6 +215,11 @@ export const useSwitchProviderMutation = (appId: AppId) => {
           },
         },
       );
+    },
+    onSettled: async () => {
+      if (appHas(appId, "piFamily")) {
+        await invalidatePiProviderCaches(queryClient, appId);
+      }
     },
   });
 };

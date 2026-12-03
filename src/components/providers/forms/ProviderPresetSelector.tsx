@@ -9,6 +9,9 @@ import { ClaudeIcon, CodexIcon } from "@/components/BrandIcons";
 import { ProviderIconBox } from "@/components/ProviderIconBox";
 import type { ProviderPreset } from "@/config/claudeProviderPresets";
 import type { CodexProviderPreset } from "@/config/codexProviderPresets";
+import type { PiProviderPreset } from "@/config/piProviderPresets";
+import type { DshProviderPreset } from "@/config/dshProviderPresets";
+import type { ZCodeProviderPreset } from "@/config/zcodeProviderPresets";
 import type { ProviderCategory } from "@/types";
 import type { AppId } from "@/lib/api";
 import { cn } from "@/lib/utils";
@@ -51,7 +54,12 @@ import {
 
 type PresetTranslator = (key: string) => unknown;
 
-export type AnyPreset = ProviderPreset | CodexProviderPreset;
+export type AnyPreset =
+  | ProviderPreset
+  | CodexProviderPreset
+  | PiProviderPreset
+  | DshProviderPreset
+  | ZCodeProviderPreset;
 
 export type PresetEntry = {
   id: string;

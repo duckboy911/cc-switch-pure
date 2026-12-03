@@ -1,9 +1,11 @@
 mod app_config;
 mod app_store;
 mod codex_config;
+mod codex_rollout_file;
 mod commands;
 mod config;
 mod database;
+mod dsh_config;
 mod error;
 mod host_open;
 mod init_status;
@@ -16,6 +18,7 @@ pub mod live;
 pub mod mode;
 mod model_capabilities;
 mod panic_hook;
+mod pi_config;
 mod provider;
 mod proxy;
 mod services;
@@ -24,9 +27,11 @@ mod store;
 mod sync_utils;
 #[cfg(test)]
 mod test_support;
+mod usage_events;
 #[cfg(target_os = "windows")]
 mod webview2_guard;
 mod window_fit;
+mod zcode_config;
 
 use crate::sync_utils::MutexExt;
 pub use app_config::{AppType, MultiAppConfig};
@@ -618,12 +623,31 @@ pub fn run() {
                 }
             }
 
+            if let Err(error) = crate::services::provider::initialize_dsh_profiles(&app_state) {
+                log::warn!("Initializing DeepSeek Harness profiles failed: {error}");
+            }
+
             match app_state.db.init_default_official_providers() {
                 Ok(count) if count > 0 => {
                     log::info!("✓ Seeded {count} official provider(s)");
                 }
                 Ok(_) => {}
                 Err(e) => log::warn!("✗ Failed to seed official providers: {e}"),
+            }
+
+            match crate::services::provider::import_pi_providers_from_live(&app_state) {
+                Ok(count) if count > 0 => {
+                    log::info!("✓ Synced {count} Pi provider(s) from native config");
+                }
+                Ok(_) => log::debug!("○ No Pi provider changes from native config"),
+                Err(e) => log::warn!("✗ Failed to import Pi providers: {e}"),
+            }
+            match crate::services::provider::import_zcode_providers_from_live(&app_state) {
+                Ok(count) if count > 0 => {
+                    log::info!("✓ Synced {count} ZCode provider(s) from live config");
+                }
+                Ok(_) => log::debug!("○ No ZCode provider changes from live config"),
+                Err(e) => log::warn!("✗ Failed to import ZCode providers: {e}"),
             }
 
             if !first_run_already_confirmed && fresh_install_at_startup {
@@ -635,6 +659,7 @@ pub fn run() {
             }
 
             app.manage(app_state);
+            usage_events::init(app.handle().clone());
 
             // 初始化全局出站代理 HTTP 客户端
             {
@@ -696,6 +721,57 @@ pub fn run() {
                         }
                     }
                 });
+
+                // Session log usage sync: 启动时同步一次（含费用回填），之后每 10 分钟增量同步一次
+                let db_for_session_sync = state.db.clone();
+                tauri::async_runtime::spawn(async move {
+                    const SESSION_SYNC_INTERVAL_SECS: u64 = 10 * 60;
+
+                    async fn run_session_sync(
+                        db: std::sync::Arc<crate::database::Database>,
+                        backfill: bool,
+                    ) {
+                        if !backfill && !crate::settings::get_settings().session_auto_sync_enabled {
+                            return;
+                        }
+                        let _guard = crate::services::session_usage::session_sync_mutex()
+                            .lock()
+                            .await;
+                        let task = tauri::async_runtime::spawn_blocking(move || {
+                            if backfill {
+                                if let Err(error) = db.backfill_missing_usage_costs() {
+                                    log::warn!("Usage cost startup backfill failed: {error}");
+                                }
+                            }
+                            if !crate::settings::get_settings().session_auto_sync_enabled {
+                                return crate::services::session_usage::SessionSyncResult::default();
+                            }
+                            crate::services::session_usage::sync_all_unlocked(&db)
+                        });
+                        match task.await {
+                            Ok(result) if !result.errors.is_empty() => {
+                                log::warn!(
+                                    "Session usage sync completed with {} error(s)",
+                                    result.errors.len()
+                                );
+                            }
+                            Ok(_) => {}
+                            Err(error) => log::warn!("Session usage blocking task failed: {error}"),
+                        }
+                    }
+
+                    run_session_sync(db_for_session_sync.clone(), true).await;
+
+                    let mut interval = tokio::time::interval(std::time::Duration::from_secs(
+                        SESSION_SYNC_INTERVAL_SECS,
+                    ));
+                    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                    interval.tick().await;
+                    loop {
+                        interval.tick().await;
+                        run_session_sync(db_for_session_sync.clone(), false).await;
+                    }
+                });
             });
 
             // 配置并显示主窗口
@@ -731,7 +807,7 @@ pub fn run() {
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
-            // Provider management (Claude + Codex)
+            // Provider management (Claude + Codex + Pi + Dsh + ZCode)
             commands::get_providers,
             commands::get_unreadable_providers,
             commands::get_current_provider,
@@ -740,12 +816,23 @@ pub fn run() {
             commands::get_provider_editor_view,
             commands::delete_provider,
             commands::switch_provider,
+            commands::add_provider_to_live_config,
+            commands::remove_provider_from_live_config,
             commands::import_default_config,
             commands::update_providers_sort_order,
             commands::read_live_provider_settings,
             commands::get_custom_endpoints,
             commands::add_custom_endpoint,
             commands::remove_custom_endpoint,
+            // Pi, DeepSeek Harness & ZCode commands
+            commands::get_pi_current_state,
+            commands::dsh_account_status,
+            commands::dsh_account_sign_out,
+            commands::dsh_account_login_start,
+            commands::dsh_account_login_poll,
+            commands::dsh_account_login_cancel,
+            commands::import_zcode_providers_from_live,
+            commands::get_zcode_live_provider_ids,
             // Config paths & dialogs
             commands::get_config_status,
             commands::get_config_dir,
@@ -828,6 +915,30 @@ pub fn run() {
             commands::set_global_proxy_url,
             commands::test_proxy_url,
             commands::scan_local_proxies,
+            // Usage Center (proxy request logs, pricing, exchange rates & 5-app session usage)
+            commands::get_usage_summary,
+            commands::get_session_usage_summary,
+            commands::get_usage_summary_by_app,
+            commands::get_usage_trends,
+            commands::get_usage_first_date,
+            commands::get_provider_stats,
+            commands::get_model_stats,
+            commands::get_request_logs,
+            commands::get_request_detail,
+            commands::get_model_pricing,
+            commands::update_model_pricing,
+            commands::update_model_pricing_batch,
+            commands::delete_model_pricing,
+            commands::get_models_dev_sync_config,
+            commands::save_models_dev_sync_config,
+            commands::record_models_dev_sync_result,
+            commands::fetch_models_dev,
+            commands::get_pricing_model_source,
+            commands::set_pricing_model_source,
+            commands::sync_session_usage,
+            commands::rebuild_codex_usage,
+            commands::get_session_usage_last_sync,
+            commands::fetch_exchange_rates,
         ]);
 
     let app = builder

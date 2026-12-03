@@ -6,11 +6,17 @@ import { cn } from "@/lib/utils";
 export const APP_DISPLAY_NAME: Record<AppId, string> = {
   claude: "Claude Code",
   codex: "Codex",
+  pi: "Pi",
+  dsh: "DeepSeek Harness",
+  zcode: "ZCode",
 };
 
 const APP_ICON_NAME: Record<AppId, string> = {
   claude: "claude",
   codex: "openai",
+  pi: "pi",
+  dsh: "deepseek",
+  zcode: "zcode",
 };
 
 interface AppGlyphProps {

@@ -106,6 +106,7 @@ pub fn encode(app: &AppType, key: &str, model: &str, one_m: bool) -> String {
             let marker = if one_m { ONE_M_MARKER_FOR_CLIENT } else { "" };
             format!("{CLAUDE_PREFIX}{key}{CLAUDE_SEPARATOR}{model}{marker}")
         }
+        _ => model.to_string(),
     }
 }
 
@@ -144,6 +145,7 @@ pub fn decode<'a>(app: &AppType, id: &'a str) -> Decoded<'a> {
             }
             (rest, "/", false)
         }
+        _ => return Decoded::Plain,
     };
     match rest.split_once(separator) {
         Some((key, model)) if !key.is_empty() && !model.is_empty() => {
@@ -375,7 +377,7 @@ fn model_ids_of(app: &AppType, key: &str, provider: &Provider, route: bool) -> V
             .map(|model| model.id)
             .collect(),
         AppType::Codex if !route => codex_model_ids(key, provider),
-        AppType::Codex => Vec::new(),
+        AppType::Codex | AppType::Pi | AppType::Dsh | AppType::ZCode => Vec::new(),
     }
 }
 
@@ -595,7 +597,7 @@ pub fn resolve(
                 strip_one_m_suffix_for_upstream(&published.upstream).trim() == model_part
             })
             .map(|published| published.upstream),
-        AppType::Codex => None,
+        AppType::Codex | AppType::Pi | AppType::Dsh | AppType::ZCode => None,
     }
     .unwrap_or_else(|| {
         if one_m {

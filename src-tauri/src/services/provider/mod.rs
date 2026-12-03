@@ -1,4 +1,4 @@
-//! Provider service module (Claude Code & Codex)
+//! Provider service module (Claude Code, Codex, Pi, DeepSeek Harness, ZCode)
 //!
 //! Handles provider CRUD operations, switching, and configuration management.
 
@@ -12,6 +12,7 @@ mod codex_login;
 mod editor_toml;
 mod endpoints;
 mod live;
+mod pi;
 
 use indexmap::IndexMap;
 use serde::Deserialize;
@@ -26,14 +27,23 @@ use crate::store::AppState;
 
 // Re-export sub-module functions for external access
 pub use live::{
-    import_default_config, read_live_settings, should_import_default_config_on_startup,
-    sync_current_to_live,
+    import_default_config, import_zcode_providers_from_live, read_live_settings,
+    should_import_default_config_on_startup, sync_current_to_live,
 };
+
+pub fn import_pi_providers_from_live(state: &AppState) -> Result<usize, AppError> {
+    pi::import_from_live(state)
+}
 
 pub use claude_editor::{EditorSave, EditorView};
 
 // Internal re-exports (pub(crate))
-pub(crate) use live::imports_default_config;
+pub(crate) use live::{
+    imports_default_config, initialize_dsh_profiles, provider_exists_in_live_config,
+    write_live_for_state,
+};
+
+use live::remove_provider_from_live;
 
 /// Codex official providers are safe to select during takeover: Codex keeps
 /// ownership of the active ChatGPT login and the proxy only forwards the
@@ -188,6 +198,22 @@ impl EditorSaveKind {
 /// Provider business logic service
 pub struct ProviderService;
 
+/// Native provider lists refresh saved rows as well as reading them. Keep the
+/// entire snapshot/readback under the same per-app lock as provider mutations,
+/// so an in-flight list cannot restore a deleted row or overwrite a newer edit.
+fn uses_native_lock(app_type: &AppType) -> bool {
+    matches!(app_type, AppType::Dsh)
+}
+
+fn lock_native_provider_operations(
+    state: &AppState,
+    app_type: &AppType,
+) -> Option<tokio::sync::OwnedMutexGuard<()>> {
+    uses_native_lock(app_type).then(|| {
+        futures::executor::block_on(state.proxy_service.lock_switch_for_app(app_type.as_str()))
+    })
+}
+
 /// Result of a provider switch operation, including any non-fatal warnings
 #[derive(Debug, serde::Serialize, Default)]
 #[serde(rename_all = "camelCase")]
@@ -206,6 +232,32 @@ pub struct ProviderSortUpdate {
 }
 
 impl ProviderService {
+    fn check_live_config_exists(
+        app_type: &AppType,
+        provider_id: &str,
+        live_config_managed: Option<bool>,
+    ) -> Result<bool, AppError> {
+        if live_config_managed == Some(false) {
+            Ok(provider_exists_in_live_config(app_type, provider_id).unwrap_or(false))
+        } else {
+            provider_exists_in_live_config(app_type, provider_id)
+        }
+    }
+
+    fn provider_live_config_managed(provider: &Provider) -> Option<bool> {
+        provider
+            .meta
+            .as_ref()
+            .and_then(|meta| meta.live_config_managed)
+    }
+
+    fn set_provider_live_config_managed(provider: &mut Provider, managed: bool) {
+        provider
+            .meta
+            .get_or_insert_with(Default::default)
+            .live_config_managed = Some(managed);
+    }
+
     fn normalize_provider_if_claude(app_type: &AppType, provider: &mut Provider) {
         if matches!(app_type, AppType::Claude) {
             let mut v = provider.settings_config.clone();
@@ -220,6 +272,46 @@ impl ProviderService {
         state: &AppState,
         app_type: AppType,
     ) -> Result<IndexMap<String, Provider>, AppError> {
+        let _native_guard = lock_native_provider_operations(state, &app_type);
+        if app_type == AppType::Dsh {
+            if let Err(error) = initialize_dsh_profiles(state) {
+                log::warn!("Initializing DeepSeek Harness profiles failed: {error}");
+            }
+        }
+        if app_type == AppType::Pi {
+            return pi::list(state);
+        }
+        if app_type == AppType::Dsh {
+            let native = crate::dsh_config::get_providers()?;
+            let mut saved = match state.db.get_all_providers(&app_type) {
+                Ok(saved) => saved,
+                // 有读不出来的行时不合并：按「库里没有」补存原生条目会盖掉那一行。
+                Err(error) => {
+                    log::warn!("Not merging native {app_type:?} providers: {error}");
+                    return Ok(state.db.get_provider_rows(&app_type)?.readable);
+                }
+            };
+            for (id, config) in &native {
+                if !saved.contains_key(id) {
+                    let name = config.get("name").and_then(Value::as_str).unwrap_or(id);
+                    saved.insert(
+                        id.clone(),
+                        Provider::with_id(id.clone(), name.into(), config.clone(), None),
+                    );
+                }
+            }
+            for (id, provider) in &mut saved {
+                if let Some(config) = native.get(id) {
+                    if let Some(name) = config.get("name").and_then(Value::as_str) {
+                        provider.name = name.into();
+                    }
+                    provider.settings_config = config.clone();
+                }
+                Self::set_provider_live_config_managed(provider, native.contains_key(id));
+                state.db.save_provider(&app_type, provider)?;
+            }
+            return Ok(saved);
+        }
         Ok(state.db.get_provider_rows(&app_type)?.readable)
     }
 
@@ -245,11 +337,42 @@ impl ProviderService {
         .map(|opt| opt.unwrap_or_default())
     }
 
+    fn save_native_provider(
+        state: &AppState,
+        app_type: &AppType,
+        provider: &Provider,
+        write_live: bool,
+        create: bool,
+    ) -> Result<bool, AppError> {
+        if matches!(app_type, AppType::Dsh) {
+            return if write_live {
+                crate::dsh_config::save_and_commit(
+                    &provider.id,
+                    Some(provider.settings_config.clone()),
+                    create,
+                    || {
+                        state.db.save_provider(app_type, provider)?;
+                        Ok(true)
+                    },
+                )
+            } else {
+                state.db.save_provider(app_type, provider)?;
+                Ok(true)
+            };
+        }
+        Err(AppError::InvalidInput(format!(
+            "App {} does not use native provider save",
+            app_type.as_str()
+        )))
+    }
+
     /// 新增供应商之前的规范化和校验，`add` 和 `add_without_switching` 共用。
     fn prepare_new_provider(app_type: &AppType, provider: &mut Provider) -> Result<(), AppError> {
         Self::normalize_provider_if_claude(app_type, provider);
         Self::validate_provider_settings(app_type, provider)?;
-        keep_common_config_for_old_versions(provider);
+        if matches!(app_type, AppType::Claude | AppType::Codex) {
+            keep_common_config_for_old_versions(provider);
+        }
         Ok(())
     }
 
@@ -259,6 +382,9 @@ impl ProviderService {
         app_type: AppType,
         provider: Provider,
     ) -> Result<bool, AppError> {
+        if app_type.spec().additive {
+            return Self::add(state, app_type, provider, false);
+        }
         let mut provider = provider;
         Self::prepare_new_provider(&app_type, &mut provider)?;
         let _switch_guard = crate::mode::controller::lock_settled_blocking(state, &app_type)?;
@@ -271,17 +397,62 @@ impl ProviderService {
         state: &AppState,
         app_type: AppType,
         provider: Provider,
-        _add_to_live: bool,
+        add_to_live: bool,
     ) -> Result<bool, AppError> {
+        let _native_guard = lock_native_provider_operations(state, &app_type);
+        if app_type == AppType::Pi {
+            return pi::add(state, provider, add_to_live);
+        }
+
         let mut provider = provider;
         Self::prepare_new_provider(&app_type, &mut provider)?;
+        if app_type.spec().additive {
+            Self::set_provider_live_config_managed(&mut provider, add_to_live);
+        }
 
         if matches!(app_type, AppType::Codex) {
             return Self::add_codex(state, provider);
         }
 
+        if matches!(app_type, AppType::Dsh) {
+            if state
+                .db
+                .get_provider_by_id(&provider.id, &app_type)?
+                .is_some()
+                || crate::dsh_config::provider_key_exists(&provider.id)?
+            {
+                return Err(AppError::InvalidInput(format!(
+                    "{} provider key '{}' already exists",
+                    app_type.as_str(),
+                    provider.id
+                )));
+            }
+            return Self::save_native_provider(state, &app_type, &provider, add_to_live, true);
+        }
+
         let _switch_guard = crate::mode::controller::lock_settled_blocking(state, &app_type)?;
+
+        // 累加式写 live 失败（如配置文件解析不了）时要撤回这一行，先记下原来的
+        let existing_row = if app_type.spec().additive {
+            state.db.get_provider_by_id(&provider.id, &app_type)?
+        } else {
+            None
+        };
+
         state.db.save_provider(&app_type, &provider)?;
+
+        if app_type.spec().additive {
+            if !add_to_live {
+                return Ok(true);
+            }
+            return Self::keep_row_if_written(
+                state,
+                &app_type,
+                &provider.id,
+                existing_row.as_ref(),
+                write_live_for_state(state, &app_type, &provider),
+            );
+        }
 
         let current = crate::mode::current::provider_for(
             &state.db,
@@ -375,6 +546,10 @@ impl ProviderService {
                     meta.or(stored_meta.as_ref()),
                 )
             }
+            other => Err(AppError::InvalidInput(format!(
+                "{} 的编辑器还不支持按关键字段显示",
+                other.as_str()
+            ))),
         }
     }
 
@@ -394,7 +569,7 @@ impl ProviderService {
         };
         let official = match app_type {
             AppType::Codex => codex_direct::is_official(&row),
-            AppType::Claude => false,
+            AppType::Claude | AppType::Pi | AppType::Dsh | AppType::ZCode => false,
         };
         Ok(if official {
             Some("official".to_string())
@@ -613,6 +788,11 @@ impl ProviderService {
         original_id: Option<&str>,
         provider: Provider,
     ) -> Result<bool, AppError> {
+        let _native_guard = lock_native_provider_operations(state, &app_type);
+        if app_type == AppType::Pi {
+            return pi::update(state, original_id, provider);
+        }
+
         let mut provider = provider;
         let original_id = original_id.unwrap_or(provider.id.as_str()).to_string();
         let provider_id_changed = original_id != provider.id;
@@ -629,9 +809,94 @@ impl ProviderService {
         }
 
         if provider_id_changed {
-            return Err(AppError::Message(
-                "Only additive-mode providers support changing provider key".to_string(),
-            ));
+            if !app_type.spec().additive {
+                return Err(AppError::Message(
+                    "Only additive-mode providers support changing provider key".to_string(),
+                ));
+            }
+
+            let Some(existing_provider) = existing_provider else {
+                return Err(AppError::Message(format!(
+                    "Original provider '{}' does not exist in app '{}'",
+                    original_id,
+                    app_type.as_str()
+                )));
+            };
+
+            let original_in_live = Self::check_live_config_exists(
+                &app_type,
+                &original_id,
+                Self::provider_live_config_managed(&existing_provider),
+            )?;
+            if original_in_live {
+                return Err(AppError::Message(
+                    "Provider key cannot be changed after the provider has been added to the app config"
+                        .to_string(),
+                ));
+            }
+
+            let next_id_in_live = Self::check_live_config_exists(
+                &app_type,
+                &provider.id,
+                Self::provider_live_config_managed(&existing_provider),
+            )?;
+            if state
+                .db
+                .get_provider_by_id(&provider.id, &app_type)?
+                .is_some()
+                || next_id_in_live
+            {
+                return Err(AppError::Message(format!(
+                    "Provider '{}' already exists in app '{}'",
+                    provider.id,
+                    app_type.as_str()
+                )));
+            }
+
+            Self::set_provider_live_config_managed(&mut provider, false);
+            let was_current = crate::mode::current::local_direct_pointer(&app_type).as_deref()
+                == Some(original_id.as_str());
+            state.db.save_provider(&app_type, &provider)?;
+            state.db.delete_provider(&app_type, &original_id)?;
+
+            if was_current {
+                crate::settings::set_current_provider(&app_type, Some(provider.id.as_str()))?;
+            }
+
+            return Ok(true);
+        }
+
+        // Additive mode apps (DSH, ZCode): only sync to live when the provider
+        // already exists in live config. Editing a DB-only provider must not auto-add it.
+        if app_type.spec().additive {
+            let live_config_managed = Self::check_live_config_exists(
+                &app_type,
+                &provider.id,
+                Self::provider_live_config_managed(&provider).or_else(|| {
+                    existing_provider
+                        .as_ref()
+                        .and_then(Self::provider_live_config_managed)
+                }),
+            )?;
+            Self::set_provider_live_config_managed(&mut provider, live_config_managed);
+
+            if matches!(app_type, AppType::Dsh) {
+                return Self::save_native_provider(
+                    state,
+                    &app_type,
+                    &provider,
+                    live_config_managed,
+                    false,
+                );
+            }
+
+            state.db.save_provider(&app_type, &provider)?;
+
+            if !live_config_managed {
+                return Ok(true);
+            }
+            write_live_for_state(state, &app_type, &provider)?;
+            return Ok(true);
         }
 
         let mode = crate::mode::current::mode_state(&app_type);
@@ -715,9 +980,31 @@ impl ProviderService {
     /// Delete a provider
     ///
     /// 直连指针或代理路由指着的供应商不能删（见 `mode::current::is_referenced`）。
+    /// 对于累加模式应用（Pi, DSH, ZCode），可以随时删除任意供应商，同时从 live 配置中移除。
     pub fn delete(state: &AppState, app_type: AppType, id: &str) -> Result<(), AppError> {
+        let _native_guard = lock_native_provider_operations(state, &app_type);
         if state.db.get_unreadable_provider(&app_type, id)?.is_some() {
             return Self::delete_unreadable(state, &app_type, id);
+        }
+        if app_type == AppType::Pi {
+            return pi::delete(state, id);
+        }
+        if matches!(app_type, AppType::Dsh) {
+            return crate::dsh_config::save_and_commit(id, None, false, || {
+                state.db.delete_provider(&app_type, id)
+            });
+        }
+
+        if app_type.spec().additive {
+            let existing = state.db.get_provider_by_id(id, &app_type)?;
+            let live_managed = existing
+                .as_ref()
+                .and_then(Self::provider_live_config_managed);
+            if Self::check_live_config_exists(&app_type, id, live_managed)? {
+                remove_provider_from_live(&app_type, id)?;
+            }
+            state.db.delete_provider(&app_type, id)?;
+            return Ok(());
         }
 
         if crate::mode::current::is_referenced(&state.db, &app_type, id)? {
@@ -740,12 +1027,58 @@ impl ProviderService {
 
     /// 读不出来的行只删库里这一行：正被使用的照样不能删。
     fn delete_unreadable(state: &AppState, app_type: &AppType, id: &str) -> Result<(), AppError> {
-        if crate::mode::current::is_referenced(&state.db, app_type, id)? {
+        if !app_type.spec().additive
+            && crate::mode::current::is_referenced(&state.db, app_type, id)?
+        {
             return Err(AppError::Message(
                 "无法删除当前正在使用的供应商".to_string(),
             ));
         }
         state.db.delete_provider(app_type, id)
+    }
+
+    /// 累加式应用启用供应商一律走 `switch`，不走这个单独的入口。
+    pub fn add_to_live_config(
+        _state: &AppState,
+        app_type: AppType,
+        _id: &str,
+    ) -> Result<(), AppError> {
+        Err(AppError::InvalidInput(format!(
+            "{} adds providers through switch",
+            app_type.as_str()
+        )))
+    }
+
+    /// Remove provider from live config only (for additive mode apps: Pi, DSH, ZCode).
+    ///
+    /// Does NOT delete from database - provider remains in the list.
+    pub fn remove_from_live_config(
+        state: &AppState,
+        app_type: AppType,
+        id: &str,
+    ) -> Result<(), AppError> {
+        let _native_guard = lock_native_provider_operations(state, &app_type);
+        if app_type == AppType::Pi {
+            return pi::remove(state, id);
+        }
+        if app_type == AppType::Dsh {
+            return crate::dsh_config::save_and_commit(id, None, false, || {
+                if let Some(mut provider) = state.db.get_provider_by_id(id, &app_type)? {
+                    Self::set_provider_live_config_managed(&mut provider, false);
+                    state.db.save_provider(&app_type, &provider)?;
+                }
+                Ok(())
+            });
+        }
+
+        remove_provider_from_live(&app_type, id)?;
+
+        if let Some(mut provider) = state.db.get_provider_by_id(id, &app_type)? {
+            Self::set_provider_live_config_managed(&mut provider, false);
+            state.db.save_provider(&app_type, &provider)?;
+        }
+
+        Ok(())
     }
 
     /// 切换供应商。
@@ -783,11 +1116,28 @@ impl ProviderService {
         app_type: AppType,
         id: &str,
     ) -> Result<SwitchResult, AppError> {
+        let _native_guard = lock_native_provider_operations(state, &app_type);
+        if app_type == AppType::Pi {
+            return pi::enable(state, id);
+        }
+
         let rows = state.db.get_provider_rows(&app_type)?;
         let provider = rows
             .get(id)?
             .ok_or_else(|| AppError::Message(format!("供应商 {id} 不存在")))?;
         let providers = &rows.readable;
+
+        if app_type == AppType::Dsh {
+            let mut provider = provider.clone();
+            Self::set_provider_live_config_managed(&mut provider, true);
+            crate::dsh_config::save_and_commit(
+                id,
+                Some(provider.settings_config.clone()),
+                false,
+                || state.db.save_provider(&app_type, &provider),
+            )?;
+            return Ok(SwitchResult::default());
+        }
 
         let _switch_guard = crate::mode::controller::lock_settled_blocking(state, &app_type)?;
 
@@ -834,22 +1184,53 @@ impl ProviderService {
             .get(id)
             .ok_or_else(|| AppError::Message(format!("供应商 {id} 不存在")))?;
 
-        let previous = crate::mode::current::provider_for(
-            &state.db,
-            &app_type,
-            crate::mode::current::Purpose::Direct,
-        )
-        .ok()
-        .flatten();
-        log::info!(
-            "[SWITCH] {} 直连：{} → {id}，写客户端配置",
-            app_type.as_str(),
-            previous.as_deref().unwrap_or("（无）")
-        );
+        if app_type.spec().additive {
+            log::info!("[SWITCH] {} 写入 {id}（累加式应用）", app_type.as_str());
+        } else {
+            let previous = crate::mode::current::provider_for(
+                &state.db,
+                &app_type,
+                crate::mode::current::Purpose::Direct,
+            )
+            .ok()
+            .flatten();
+            log::info!(
+                "[SWITCH] {} 直连：{} → {id}，写客户端配置",
+                app_type.as_str(),
+                previous.as_deref().unwrap_or("（无）")
+            );
+        }
 
         match app_type {
             AppType::Claude => Self::switch_claude_direct(state, provider, providers),
             AppType::Codex => Self::switch_codex_direct(state, provider, providers),
+            AppType::ZCode => {
+                write_live_for_state(state, &app_type, provider)?;
+                if Self::provider_live_config_managed(provider) != Some(true) {
+                    let mut updated = provider.clone();
+                    Self::set_provider_live_config_managed(&mut updated, true);
+                    if let Err(e) = state.db.save_provider(&app_type, &updated) {
+                        match remove_provider_from_live(&app_type, &provider.id) {
+                            Ok(()) => {
+                                return Err(AppError::Message(format!(
+                                    "Failed to persist live_config_managed for '{}' after writing live config; live changes were rolled back: {e}",
+                                    provider.id
+                                )));
+                            }
+                            Err(rollback_err) => {
+                                return Err(AppError::Message(format!(
+                                    "Failed to persist live_config_managed for '{}' after writing live config: {e}; additionally failed to roll back live config: {rollback_err}",
+                                    provider.id
+                                )));
+                            }
+                        }
+                    }
+                }
+                Ok(SwitchResult::default())
+            }
+            AppType::Pi | AppType::Dsh => {
+                unreachable!("Pi and DSH switches are handled before switch_normal")
+            }
         }
     }
 
@@ -1005,6 +1386,7 @@ impl ProviderService {
         match app_type {
             AppType::Claude => Self::extract_claude_common_config(&provider.settings_config),
             AppType::Codex => Self::extract_codex_common_config(&provider.settings_config),
+            AppType::Pi | AppType::Dsh | AppType::ZCode => Ok(String::new()),
         }
     }
 
@@ -1016,6 +1398,7 @@ impl ProviderService {
         match app_type {
             AppType::Claude => Self::extract_claude_common_config(settings_config),
             AppType::Codex => Self::extract_codex_common_config(settings_config),
+            AppType::Pi | AppType::Dsh | AppType::ZCode => Ok(String::new()),
         }
     }
 
@@ -1237,6 +1620,13 @@ impl ProviderService {
     }
 
     fn validate_provider_settings(app_type: &AppType, provider: &Provider) -> Result<(), AppError> {
+        if let Some(raw) = provider
+            .meta
+            .as_ref()
+            .and_then(|meta| meta.billing_multiplier.as_deref())
+        {
+            crate::provider::parse_billing_multiplier(raw).map_err(AppError::InvalidInput)?;
+        }
         match app_type {
             AppType::Claude => {
                 if !provider.settings_config.is_object() {
@@ -1285,6 +1675,19 @@ impl ProviderService {
                     if let Some(cfg_text) = config_value.as_str() {
                         crate::codex_config::validate_config_toml(cfg_text)?;
                     }
+                }
+            }
+            AppType::Dsh => {
+                crate::dsh_config::validate_provider(&provider.id, &provider.settings_config)?;
+            }
+            AppType::Pi => {
+                crate::pi_config::validate_provider_node(&provider.id, &provider.settings_config)?;
+            }
+            AppType::ZCode => {
+                if !provider.settings_config.is_object() {
+                    return Err(AppError::InvalidInput(
+                        "ZCode configuration must be a JSON object".into(),
+                    ));
                 }
             }
         }

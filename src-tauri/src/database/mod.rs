@@ -1,11 +1,8 @@
 //! 数据库模块 - SQLite 数据持久化
 //!
-//! 此模块提供应用的核心数据存储功能，仅包含 Claude Code 与 Codex 所需的表：
-//! - `providers` / `provider_endpoints`
-//! - `settings`
-//! - `proxy_config`
-//! - `provider_health`
-//! - `proxy_live_backup`
+//! 此模块提供应用的核心数据存储与用量中心持久化功能，共 11 张表：
+//! - 核心表：`providers` / `provider_endpoints` / `settings` / `proxy_config` / `provider_health` / `proxy_live_backup`
+//! - 用量表：`proxy_request_logs` / `model_pricing` / `usage_daily_rollups` / `session_log_sync` / `session_usage_dedup`
 
 pub(crate) mod backup;
 mod dao;
@@ -18,6 +15,7 @@ mod tests;
 
 // DAO 类型导出供外部使用
 pub(crate) use dao::providers_seed::CODEX_OFFICIAL_PROVIDER_ID;
+pub(crate) use dao::proxy::{PRICING_SOURCE_REQUEST, PRICING_SOURCE_RESPONSE};
 pub use dao::FailoverQueueItem;
 pub use dao::UnreadableEntry;
 
@@ -30,7 +28,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 /// 当前 Schema 版本号
-pub(crate) const SCHEMA_VERSION: i32 = 1;
+pub(crate) const SCHEMA_VERSION: i32 = 2;
 
 /// 安全地序列化 JSON，避免 unwrap panic
 pub(crate) fn to_json_string<T: Serialize>(value: &T) -> Result<String, AppError> {
@@ -83,12 +81,22 @@ impl RecoverPoisoned for Connection {
     }
 }
 
+impl RecoverPoisoned for Option<crate::services::usage_stats::LogCountCache> {
+    /// 只是加速用的缓存，清空后下次查询重新统计。
+    fn recover_poisoned(&mut self) -> Result<(), AppError> {
+        *self = None;
+        Ok(())
+    }
+}
+
 /// 数据库连接封装
 #[derive(Clone)]
 pub struct Database {
     pub(crate) conn: Arc<Mutex<Connection>>,
     pub(crate) read_cache: Arc<read_cache::ProxyReadCache>,
     pub(crate) route_revisions: Arc<[AtomicU64; AppType::ALL.len()]>,
+    /// 请求日志总数缓存，见 `services::usage_stats::LogCountCache`
+    pub(crate) log_count_cache: Arc<Mutex<Option<crate::services::usage_stats::LogCountCache>>>,
 }
 
 fn register_db_change_hook(conn: &Connection, cache: Arc<read_cache::ProxyReadCache>) {
@@ -113,7 +121,12 @@ fn register_db_change_hook(conn: &Connection, cache: Arc<read_cache::ProxyReadCa
                 rusqlite::hooks::Authorization::Allow
             }
             rusqlite::hooks::AuthAction::Delete {
-                table_name: "settings" | "proxy_config" | "providers" | "provider_endpoints",
+                table_name:
+                    "settings"
+                        | "proxy_config"
+                        | "model_pricing"
+                        | "providers"
+                        | "provider_endpoints",
             } => rusqlite::hooks::Authorization::Ignore,
             _ => rusqlite::hooks::Authorization::Allow,
         },
@@ -222,6 +235,7 @@ impl Database {
 
         let db = Self {
             conn: Arc::new(Mutex::new(conn)),
+            log_count_cache: Arc::new(Mutex::new(None)),
             read_cache,
             route_revisions: Arc::default(),
         };
@@ -244,6 +258,10 @@ impl Database {
         db.apply_schema_migrations()?;
         if let Err(e) = db.ensure_incremental_auto_vacuum() {
             log::warn!("Failed to ensure incremental auto-vacuum: {e}");
+        }
+        db.ensure_model_pricing_seeded()?;
+        if let Err(e) = crate::services::model_pricing::sync_local_model_pricing(&db) {
+            log::warn!("Failed to sync local model pricing file: {e}");
         }
 
         Ok(db)
@@ -276,10 +294,12 @@ impl Database {
 
         let db = Self {
             conn: Arc::new(Mutex::new(conn)),
+            log_count_cache: Arc::new(Mutex::new(None)),
             read_cache,
             route_revisions: Arc::default(),
         };
         db.create_tables()?;
+        db.ensure_model_pricing_seeded()?;
 
         Ok(db)
     }

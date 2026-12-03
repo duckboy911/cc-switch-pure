@@ -21,6 +21,32 @@ pub async fn get_config_status(app: String) -> Result<ConfigStatus, String> {
 
             Ok(ConfigStatus { exists, path })
         }
+        AppType::Pi => {
+            let config_path = crate::pi_config::get_pi_models_path()?;
+            let path = crate::pi_config::get_pi_agent_dir()?
+                .to_string_lossy()
+                .to_string();
+            Ok(ConfigStatus {
+                exists: config_path.exists(),
+                path,
+            })
+        }
+        AppType::Dsh => {
+            let file = crate::dsh_config::config_path();
+            Ok(ConfigStatus {
+                exists: file.exists(),
+                path: file.to_string_lossy().to_string(),
+            })
+        }
+        AppType::ZCode => {
+            let provider_config = crate::zcode_config::get_zcode_provider_config_path();
+            Ok(ConfigStatus {
+                exists: provider_config.exists(),
+                path: crate::zcode_config::get_zcode_dir()
+                    .to_string_lossy()
+                    .into_owned(),
+            })
+        }
     }
 }
 
@@ -34,6 +60,9 @@ fn app_config_dir(app: &str) -> Result<std::path::PathBuf, String> {
     let dir = match AppType::from_str(app)? {
         AppType::Claude => config::get_claude_config_dir(),
         AppType::Codex => codex_config::get_codex_config_dir(),
+        AppType::Pi => crate::pi_config::get_pi_agent_dir()?,
+        AppType::Dsh => crate::dsh_config::data_dir(),
+        AppType::ZCode => crate::zcode_config::get_zcode_dir(),
     };
 
     Ok(dir)

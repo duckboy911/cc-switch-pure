@@ -21,6 +21,7 @@ export function ProviderEmptyState({
   onImport,
 }: ProviderEmptyStateProps) {
   const { t } = useTranslation();
+  const emptyCopyNs = appId === "pi" || appId === "dsh" ? appId : null;
   const showKeyFieldsHint = appHas(appId, "editorView");
 
   return (
@@ -28,7 +29,16 @@ export function ProviderEmptyState({
       <div className="mb-5 flex h-14 w-14 items-center justify-center rounded-2xl border border-border bg-subtle text-fg-2">
         <Server className="h-6 w-6" strokeWidth={1.5} aria-hidden="true" />
       </div>
-      <h2 className="text-section text-fg-1">{t("provider.noProviders")}</h2>
+      <h2 className="text-section text-fg-1">
+        {emptyCopyNs
+          ? t(`${emptyCopyNs}.empty.title`)
+          : t("provider.noProviders")}
+      </h2>
+      {emptyCopyNs && (
+        <p className="mt-2 max-w-lg text-body text-fg-2">
+          {t(`${emptyCopyNs}.empty.description`)}
+        </p>
+      )}
       {showKeyFieldsHint && (
         <p className="mt-2 max-w-lg text-body text-fg-2">
           {t("provider.noProvidersDescriptionKeyFields")}
@@ -48,7 +58,7 @@ export function ProviderEmptyState({
               {t("provider.addProvider")}
             </Button>
           )}
-          {onImport && (
+          {!emptyCopyNs && onImport && (
             <HelpTip title={t("provider.noProviders")}>
               {t("provider.noProvidersDescription")}
             </HelpTip>

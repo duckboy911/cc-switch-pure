@@ -8,6 +8,8 @@ import {
   supportsFailover,
   supportsOfficialProxyTakeover,
 } from "@/utils/providerCapabilities";
+import { appHas } from "@/config/appSpecs";
+import { APP_DISPLAY_NAME } from "@/components/shell/AppGlyph";
 
 /**
  * 供应商卡片怎么画（v7）：当前那张的模式色、状态文字或按钮、徽标。由列表按应用和正在查看的
@@ -628,6 +630,104 @@ function buildSwitchSectionsByView(input: SwitchModeInput): ProviderSection[] {
       key: "available",
       title: t("providerCard.section.available", { count: availItems.length }),
       items: availItems,
+    },
+  ];
+}
+
+// ─── 共存式 / 累加式应用（Pi / DeepSeek Harness / ZCode）──────────────────────
+
+export interface AdditiveInput {
+  app: AppId;
+  t: TFunction;
+  providers: Provider[];
+  isInConfig: (provider: Provider) => boolean;
+  /** Pi：读不到当前配置时一律不能改 */
+  piStateUnavailable?: boolean;
+  /** 「已添加」里列表外另画的卡（DSH 的 DeepSeek 账号卡），计入标题数字 */
+  extraAdded?: number;
+  actions: {
+    add: (provider: Provider) => void;
+    remove: (provider: Provider) => void;
+  };
+}
+
+export function buildAdditiveSections(input: AdditiveInput): ProviderSection[] {
+  const { app, t, providers, actions } = input;
+  const piBlocked = input.piStateUnavailable
+    ? t(`${app}.current.stateUnavailableHint`, {
+        defaultValue: "无法读取当前配置，请先检查配置文件",
+      })
+    : undefined;
+
+  const added: ProviderSection["items"] = [];
+  const available: ProviderSection["items"] = [];
+
+  for (const p of providers) {
+    const chips: CardChip[] = [];
+
+    if (!input.isInConfig(p)) {
+      available.push({
+        provider: p,
+        presentation: {
+          chips,
+          deleteDisabledReason: piBlocked,
+          buttons: [
+            {
+              key: "add",
+              label: appHas(app, "piFamily")
+                ? t("providerCard.action.enable")
+                : t("providerCard.action.add"),
+              onClick: () => actions.add(p),
+              disabledReason: piBlocked,
+            },
+          ],
+        },
+      });
+      continue;
+    }
+
+    added.push({
+      provider: p,
+      presentation: {
+        chips,
+        deleteDisabledReason: piBlocked,
+        buttons: [
+          {
+            key: "remove",
+            label: t("providerCard.action.remove"),
+            onClick: () => actions.remove(p),
+            disabledReason: piBlocked,
+          },
+        ],
+      },
+    });
+  }
+
+  return [
+    {
+      key: "added",
+      title: t("providerCard.section.added", {
+        count: added.length + (input.extraAdded ?? 0),
+      }),
+      help: {
+        title: t("providerCard.section.addedHelpTitle"),
+        body:
+          app === "dsh"
+            ? t("dsh.sharedProviders")
+            : t("providerCard.section.addedHelp", {
+                app: t(`apps.${app}`, {
+                  defaultValue: APP_DISPLAY_NAME[app],
+                }),
+              }),
+      },
+      note: app === "dsh" ? t("dsh.sharedProvidersNote") : undefined,
+      emptyText: t("providerCard.section.addedEmpty"),
+      items: added,
+    },
+    {
+      key: "available",
+      title: t("providerCard.section.available", { count: available.length }),
+      items: available,
     },
   ];
 }

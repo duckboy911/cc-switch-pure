@@ -248,6 +248,7 @@ impl ProxyService {
                         }),
                 Err(_) => false,
             },
+            AppType::Pi | AppType::Dsh | AppType::ZCode => false,
         }
     }
 
@@ -257,6 +258,7 @@ impl ProxyService {
         match app_type {
             AppType::Claude => Self::is_claude_live_taken_over(config),
             AppType::Codex => Self::is_codex_live_taken_over(config),
+            AppType::Pi | AppType::Dsh | AppType::ZCode => false,
         }
     }
 

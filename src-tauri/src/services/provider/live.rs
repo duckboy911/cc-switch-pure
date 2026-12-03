@@ -1,8 +1,9 @@
-//! Live 配置的读取、首次导入和按模式分发的写入（仅 Claude Code 与 Codex）。
+//! Live 配置的读取、首次导入和按模式分发的写入。
 //!
-//! 切换式应用（Claude Code、Codex）的客户端文件只经写入引擎写（`*_direct.rs`），这里负责分发。
+//! 切换式应用（Claude Code、Codex）的客户端文件只经写入引擎写（`*_direct.rs`），
+//! 这里负责分发；累加式应用（Pi、DeepSeek Harness、ZCode）按各自规则读写。
 
-use serde_json::Value;
+use serde_json::{json, Value};
 use toml_edit::{DocumentMut, Item, TableLike};
 
 use crate::app_config::AppType;
@@ -12,6 +13,41 @@ use crate::provider::Provider;
 use crate::store::AppState;
 
 use super::normalize_claude_models_in_value;
+
+pub(crate) fn provider_exists_in_live_config(
+    app_type: &AppType,
+    provider_id: &str,
+) -> Result<bool, AppError> {
+    match app_type {
+        AppType::Pi => crate::pi_config::pi_provider_exists(provider_id),
+        AppType::Dsh => {
+            crate::dsh_config::get_providers().map(|providers| providers.contains_key(provider_id))
+        }
+        AppType::ZCode => crate::zcode_config::get_providers()
+            .map(|providers| providers.contains_key(provider_id)),
+        // 切换式应用的 live 只有当前那一家，没有按标识存的条目。
+        AppType::Claude | AppType::Codex => Ok(false),
+    }
+}
+
+/// 只从累加式应用的 live 配置里删掉这家供应商的条目，不动 DB。
+///
+/// Pi 与 DSH 的条目和 DB 由各自的服务在同一个操作里提交，调用方在走到
+/// 这里之前就分流了；切换式应用没有按标识存的条目。这些应用都报错，不静默跳过。
+pub(crate) fn remove_provider_from_live(
+    app_type: &AppType,
+    provider_id: &str,
+) -> Result<(), AppError> {
+    match app_type {
+        AppType::ZCode => crate::zcode_config::remove_provider(provider_id),
+        AppType::Claude | AppType::Codex | AppType::Pi | AppType::Dsh => {
+            Err(AppError::Message(format!(
+                "App {} does not support remove from live config",
+                app_type.as_str()
+            )))
+        }
+    }
+}
 
 fn json_is_subset(target: &Value, source: &Value) -> bool {
     match source {
@@ -259,6 +295,7 @@ fn settings_contain_common_config(app_type: &AppType, settings: &Value, snippet:
 
             toml_item_is_subset(target_doc.as_item(), source_doc.as_item())
         }
+        AppType::Pi | AppType::Dsh | AppType::ZCode => false,
     }
 }
 
@@ -319,6 +356,7 @@ pub(crate) fn remove_common_config_from_settings(
             }
             Ok(result)
         }
+        AppType::Pi | AppType::Dsh | AppType::ZCode => Ok(settings.clone()),
     }
 }
 
@@ -345,6 +383,69 @@ pub(crate) fn write_live_for_state(
             )?;
             Ok(())
         }
+        AppType::Dsh => {
+            crate::dsh_config::set_provider(&provider.id, provider.settings_config.clone())?;
+            Ok(())
+        }
+        AppType::ZCode => {
+            use crate::provider::ZCodeProviderConfig;
+            match serde_json::from_value::<ZCodeProviderConfig>(provider.settings_config.clone()) {
+                Ok(config) => crate::zcode_config::set_typed_provider(&provider.id, &config)?,
+                Err(e) => {
+                    log::warn!(
+                        "Failed to parse ZCode provider config for '{}': {}",
+                        provider.id,
+                        e
+                    );
+                    // 结构不完整时按原样写入：ZCode 侧仍是合法的个人规则片段，
+                    // 用户可以在原生界面里继续编辑。
+                    crate::zcode_config::set_provider(
+                        &provider.id,
+                        provider.settings_config.clone(),
+                    )?;
+                }
+            }
+            Ok(())
+        }
+        AppType::Pi => Err(AppError::InvalidInput(
+            "Pi providers use the Pi provider service".to_string(),
+        )),
+    }
+}
+
+/// Sync all providers to live configuration (for additive mode apps such as ZCode)
+fn sync_all_providers_to_live(state: &AppState, app_type: &AppType) -> Result<(), AppError> {
+    let providers = state.db.get_all_providers(app_type)?;
+    let mut synced_count = 0usize;
+    let mut failures = Vec::new();
+
+    for provider in providers.values() {
+        if provider
+            .meta
+            .as_ref()
+            .and_then(|meta| meta.live_config_managed)
+            == Some(false)
+        {
+            continue;
+        }
+
+        if let Err(e) = write_live_for_state(state, app_type, provider) {
+            log::warn!(
+                "Failed to sync {:?} provider '{}' to live: {e}",
+                app_type,
+                provider.id
+            );
+            failures.push(format!("{}: {e}", provider.id));
+            continue;
+        }
+        synced_count += 1;
+    }
+
+    log::info!("Synced {synced_count} {app_type:?} providers to live config");
+    if failures.is_empty() {
+        Ok(())
+    } else {
+        Err(AppError::Message(failures.join("; ")))
     }
 }
 
@@ -378,7 +479,7 @@ pub(crate) fn sync_live_for_provider_respecting_mode(
         AppType::Claude => {
             super::claude_direct::reapply(state.db.as_ref(), prev.or(Some(provider)), provider)?;
         }
-        AppType::Codex => {
+        AppType::Codex | AppType::Pi | AppType::Dsh | AppType::ZCode => {
             write_live_for_state(state, app_type, provider)?;
         }
     }
@@ -409,12 +510,51 @@ pub(crate) fn sync_current_provider_for_app_respecting_mode(
     sync_live_for_provider_respecting_mode(state, app_type, provider, None).map(Some)
 }
 
-/// Sync current provider to live configuration for Claude and Codex.
+/// Populate newly encountered DSH profiles with managed providers.
+/// The native writer records completion locally so later native deletions remain intentional.
+///
+/// An unreadable DSH provider defers seeding without writing the receipt while some profile is
+/// waiting, so skipping it would not leave it out of the new profile permanently.
+pub(crate) fn initialize_dsh_profiles(state: &AppState) -> Result<(), AppError> {
+    let provider_rows = state.db.get_provider_rows(&AppType::Dsh)?;
+    if let Some(entry) = provider_rows.unreadable.first() {
+        if crate::dsh_config::has_uninitialized_profiles()? {
+            return Err(AppError::Database(entry.error.clone()));
+        }
+        return Ok(());
+    }
+
+    let providers = provider_rows
+        .readable
+        .into_iter()
+        .filter(|(_, provider)| {
+            provider
+                .meta
+                .as_ref()
+                .and_then(|meta| meta.live_config_managed)
+                == Some(true)
+        })
+        .map(|(id, provider)| (id, provider.settings_config))
+        .collect();
+    crate::dsh_config::initialize_profiles(&providers)
+}
+
+/// Sync current provider to live configuration (switch-mode apps sync current; additive apps sync all).
 pub fn sync_current_to_live(state: &AppState) -> Result<(), AppError> {
     let mut failures = Vec::new();
+    if let Err(error) = initialize_dsh_profiles(state) {
+        failures.push(format!("provider/dsh: {error}"));
+    }
 
     for app_type in AppType::all() {
-        let result = sync_current_provider_for_app_respecting_mode(state, &app_type).map(|_| ());
+        if matches!(app_type, AppType::Pi | AppType::Dsh) {
+            continue;
+        }
+        let result = if app_type.spec().additive {
+            sync_all_providers_to_live(state, &app_type)
+        } else {
+            sync_current_provider_for_app_respecting_mode(state, &app_type).map(|_| ())
+        };
         if let Err(error) = result {
             log::warn!("同步 Provider 到 {app_type:?} 失败: {error}");
             failures.push(format!("provider/{}: {error}", app_type.as_str()));
@@ -456,6 +596,11 @@ pub fn read_live_settings(app_type: AppType) -> Result<Value, AppError> {
             }
             read_json_file(&path)
         }
+        AppType::ZCode => Ok(json!(crate::zcode_config::get_providers()?)),
+        AppType::Dsh => Ok(json!(crate::dsh_config::get_providers()?)),
+        AppType::Pi => Err(AppError::InvalidInput(
+            "Pi providers are read from Pi's native models file".to_string(),
+        )),
     }
 }
 
@@ -494,6 +639,9 @@ pub fn import_default_config(state: &AppState, app_type: AppType) -> Result<bool
             let mut v = read_json_file::<Value>(&settings_path)?;
             let _ = normalize_claude_models_in_value(&mut v);
             v
+        }
+        AppType::Pi | AppType::Dsh | AppType::ZCode => {
+            unreachable!("additive mode apps are handled by early return")
         }
     };
 
@@ -552,6 +700,131 @@ pub fn should_import_default_config_on_startup(
     }
 
     Ok(!state.db.has_any_provider_for_app(app_type)?)
+}
+
+/// 从 ZCode 的个人规则文件导入供应商到数据库。
+///
+/// 用户在 ZCode 里自己建的规则（内置 / 账号连接、从模板新建的、新建空白的）归 ZCode 管，
+/// 导入时跳过（见 [`crate::zcode_config::is_zcode_user_owned_rule`]）：CC Switch 表达不全
+/// 它们的模板和端点，导入后一回写就会丢字段。
+pub fn import_zcode_providers_from_live(state: &AppState) -> Result<usize, AppError> {
+    let providers = crate::zcode_config::get_providers()?;
+    if providers.is_empty() {
+        return Ok(0);
+    }
+
+    let mut imported = 0;
+    let mut updated = 0;
+    let existing_ids = state.db.get_provider_ids(&AppType::ZCode)?;
+    let zcode_owned = crate::zcode_config::zcode_user_owned_provider_ids()?;
+
+    for (id, settings_config) in providers {
+        if zcode_owned.contains(&id) {
+            continue;
+        }
+
+        let name = settings_config
+            .get("name")
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+            .unwrap_or_else(|| id.clone());
+
+        if existing_ids.contains(&id) {
+            match state.db.get_provider_by_id(&id, &AppType::ZCode) {
+                Ok(Some(existing)) => {
+                    // 字段级合并：只覆盖 ZCode 原生配置里真正存在的字段，
+                    // 保留用户在 CC Switch 里改过的其余内容（如 notes、category）。
+                    let merged = merge_zcode_settings(&existing.settings_config, &settings_config);
+                    if existing.settings_config != merged || existing.name != name {
+                        let mut provider = existing;
+                        provider.name = name;
+                        provider.settings_config = merged;
+                        if let Err(e) = state.db.save_provider(&AppType::ZCode, &provider) {
+                            log::warn!(
+                                "Failed to update ZCode provider '{id}' from live config: {e}"
+                            );
+                        } else {
+                            updated += 1;
+                            log::info!("Updated ZCode provider '{id}' from live config");
+                        }
+                    }
+                }
+                Ok(None) => {
+                    log::warn!("ZCode provider '{id}' disappeared while importing live config")
+                }
+                Err(e) => log::warn!("Failed to look up ZCode provider '{id}': {e}"),
+            }
+            continue;
+        }
+
+        let mut provider = Provider::with_id(id.clone(), name, settings_config, None);
+        provider.meta = Some(crate::provider::ProviderMeta {
+            live_config_managed: Some(true),
+            ..Default::default()
+        });
+
+        if let Err(e) = state.db.save_provider(&AppType::ZCode, &provider) {
+            log::warn!("Failed to import ZCode provider '{id}': {e}");
+            continue;
+        }
+
+        imported += 1;
+        log::info!("Imported ZCode provider '{id}' from live config");
+    }
+
+    Ok(imported + updated)
+}
+
+/// 把 live 里的字段合并进已有配置：live 有的一律以 live 为准，
+/// live 没有的保留数据库里的原值。顶层做浅合并即可——ZCode 的
+/// 一条规则就是一层已知字段加一层 `extra`。
+fn merge_zcode_settings(current: &Value, live: &Value) -> Value {
+    let (Some(current_obj), Some(live_obj)) = (current.as_object(), live.as_object()) else {
+        return live.clone();
+    };
+    let mut merged = current_obj.clone();
+    for (key, value) in live_obj {
+        let merged_value = match (key.as_str(), current_obj.get(key)) {
+            // options：live 只还原得出 baseURL / apiKey，其余键（请求头、超时等）留 DB 的
+            ("options", Some(Value::Object(db_options))) => match value.as_object() {
+                Some(live_options) => {
+                    let mut options = db_options.clone();
+                    for (k, v) in live_options {
+                        options.insert(k.clone(), v.clone());
+                    }
+                    Value::Object(options)
+                }
+                None => value.clone(),
+            },
+            // models：哪些模型、什么顺序以 live 为准；同 id 的模型逐键合并，live 带的键
+            // （上下文 / 输出上限 `limit`，读回时总会带上）以 live 为准，名称等 live 表达不了的留 DB 的
+            ("models", Some(Value::Object(db_models))) => match value.as_object() {
+                Some(live_models) => Value::Object(
+                    live_models
+                        .iter()
+                        .map(|(id, live_model)| {
+                            let model = match (db_models.get(id), live_model) {
+                                (Some(Value::Object(db_model)), Value::Object(lm)) => {
+                                    let mut m = db_model.clone();
+                                    for (k, v) in lm {
+                                        m.insert(k.clone(), v.clone());
+                                    }
+                                    Value::Object(m)
+                                }
+                                (Some(db_model), _) => db_model.clone(),
+                                (None, _) => live_model.clone(),
+                            };
+                            (id.clone(), model)
+                        })
+                        .collect(),
+                ),
+                None => value.clone(),
+            },
+            _ => value.clone(),
+        };
+        merged.insert(key.clone(), merged_value);
+    }
+    Value::Object(merged)
 }
 
 #[cfg(test)]

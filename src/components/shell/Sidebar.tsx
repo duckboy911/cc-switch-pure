@@ -4,6 +4,7 @@ import { useQuery } from "@tanstack/react-query";
 import { getVersion } from "@tauri-apps/api/app";
 import {
   ArrowLeft,
+  ChartColumn,
   ChevronsLeft,
   ChevronsRight,
   Database,
@@ -19,6 +20,17 @@ import type { SettingsSection, View } from "@/lib/navigation";
 import { isAppPage } from "@/lib/navigation";
 import { useSidebarCollapsed } from "@/hooks/useSidebarCollapsed";
 import { useSidebarStatus, type AppNavStatus } from "@/hooks/useSidebarStatus";
+import { useMoneyFormat } from "@/hooks/useMoneyFormat";
+import { useSettingsQuery } from "@/lib/query/settings";
+import {
+  fmtInt,
+  formatHitRatePercent,
+  formatTokensCompact,
+  getLocaleFromLanguage,
+  getResolvedLang,
+  resolveSidebarToday,
+  type SidebarTodayItem,
+} from "@/components/usage/format";
 import { HoverTip } from "@/components/ui/hover-tip";
 import { DRAG_REGION_ATTR, DRAG_REGION_STYLE, isMac } from "@/lib/platform";
 import { cn } from "@/lib/utils";
@@ -33,6 +45,7 @@ interface SidebarProps {
   view: View;
   settingsSection: SettingsSection;
   onSelectApp: (app: AppId) => void;
+  onOpenUsage: () => void;
   onOpenSettings: (section?: SettingsSection) => void;
   onSelectSettingsSection: (section: SettingsSection) => void;
   onExitSettings: () => void;
@@ -41,9 +54,10 @@ interface SidebarProps {
 type DirectoryProps = SidebarProps & { collapsed: boolean };
 
 /**
- * CC Switch Pure 精简侧栏：
+ * CC Switch Pure 侧栏：
  * - 品牌头：Precision Toggle 标志 (/logo.svg) + CC Switch Pure
- * - 应用列表：仅 Claude Code & Codex 两个目标 Agent
+ * - 应用列表：Claude Code / Codex / Pi / DeepSeek Harness / ZCode
+ * - 全局页：用量统计（含今日用量摘要）
  * - 底部：本地代理状态指示器（点击直达代理设置）+ 设置按钮
  */
 export function Sidebar(props: SidebarProps) {
@@ -177,10 +191,21 @@ function MainDirectory({
   activeApp,
   view,
   onSelectApp,
+  onOpenUsage,
   onOpenSettings,
 }: DirectoryProps) {
-  const { t } = useTranslation();
-  const { appStatus, proxyRunning, proxyStatus } = useSidebarStatus();
+  const { t, i18n } = useTranslation();
+  const { moneyShort } = useMoneyFormat();
+  const { data: settings } = useSettingsQuery();
+  const {
+    appStatus,
+    proxyRunning,
+    proxyStatus,
+    todayCost,
+    todayTokens,
+    todayRequests,
+    todayHitRate,
+  } = useSidebarStatus();
   const onAppPage = isAppPage(view);
   const proxyLabel = proxyRunning
     ? t("routingSettings.running", { defaultValue: "代理运行中" })
@@ -189,6 +214,34 @@ function MainDirectory({
     proxyRunning && proxyStatus?.port
       ? `${proxyStatus.address}:${proxyStatus.port}`
       : undefined;
+
+  const locale = getLocaleFromLanguage(getResolvedLang(i18n));
+  const todayValue = (item: SidebarTodayItem): string | null => {
+    switch (item) {
+      case "cost":
+        return todayCost > 0 ? moneyShort(todayCost) : null;
+      case "tokens":
+        return todayTokens > 0
+          ? formatTokensCompact(todayTokens, locale)
+          : null;
+      case "requests":
+        return todayRequests > 0
+          ? t("nav.todayRequests", { value: fmtInt(todayRequests, locale) })
+          : null;
+      case "hitRate":
+        return todayRequests > 0
+          ? t("nav.todayHitRate", { value: formatHitRatePercent(todayHitRate) })
+          : null;
+    }
+  };
+  const todayValues = resolveSidebarToday(settings?.usageDisplay)
+    .map(todayValue)
+    .filter((part): part is string => part != null);
+  const todayText =
+    todayValues.length > 0
+      ? t("nav.today", { value: todayValues.join(" · ") })
+      : undefined;
+  const todayTrailing = todayValues.length > 1 ? todayValues : todayText;
 
   return (
     <>
@@ -213,6 +266,25 @@ function MainDirectory({
               onSelect={() => onSelectApp(app)}
             />
           ))}
+        </div>
+
+        <div
+          className={cn(
+            "my-2 h-px shrink-0 bg-border",
+            collapsed ? "mx-auto w-rail-item" : "mx-4",
+          )}
+        />
+
+        <div className="flex shrink-0 flex-col gap-0.5">
+          <NavItem
+            collapsed={collapsed}
+            selected={view === "usage"}
+            icon={ChartColumn}
+            label={t("nav.usage")}
+            trailing={todayTrailing}
+            trailingLabel={todayText}
+            onClick={onOpenUsage}
+          />
         </div>
       </div>
 
@@ -453,12 +525,16 @@ function NavItem({
   selected,
   icon: Icon,
   label,
+  trailing,
+  trailingLabel,
   onClick,
 }: {
   collapsed: boolean;
   selected: boolean;
   icon: IconComponent;
   label: string;
+  trailing?: string | string[];
+  trailingLabel?: string;
   onClick: () => void;
 }) {
   const glyph = (size: number) => (
@@ -466,14 +542,15 @@ function NavItem({
       <Icon className={size === 20 ? "h-5 w-5" : "h-[18px] w-[18px]"} />
     </span>
   );
+  const tip = trailingLabel ? `${label} · ${trailingLabel}` : label;
 
   if (collapsed) {
     return (
-      <HoverTip content={label} side="right" disableHoverableContent>
+      <HoverTip content={tip} side="right" disableHoverableContent>
         <button
           type="button"
           onClick={onClick}
-          aria-label={label}
+          aria-label={tip}
           aria-current={selected ? "page" : undefined}
           className={cn(
             "mx-auto flex h-8 w-rail-item shrink-0 items-center justify-center rounded-control transition-colors hover:bg-subtle",
@@ -487,18 +564,37 @@ function NavItem({
   }
 
   return (
-    <button
-      type="button"
-      onClick={onClick}
-      aria-current={selected ? "page" : undefined}
-      className={cn(
-        "mx-2 flex h-nav-row w-[184px] shrink-0 items-center gap-2 rounded-control px-2 text-start transition-colors hover:bg-subtle",
-        selected && "bg-selected font-medium hover:bg-selected",
-      )}
+    <HoverTip
+      content={trailingLabel && Array.isArray(trailing) ? tip : undefined}
+      side="right"
+      disableHoverableContent
     >
-      {glyph(18)}
-      <span className="min-w-0 flex-1 truncate">{label}</span>
-    </button>
+      <button
+        type="button"
+        onClick={onClick}
+        aria-label={trailingLabel ? tip : undefined}
+        aria-current={selected ? "page" : undefined}
+        className={cn(
+          "mx-2 flex h-nav-row w-[184px] shrink-0 items-center gap-2 rounded-control px-2 text-start transition-colors hover:bg-subtle",
+          selected && "bg-selected font-medium hover:bg-selected",
+        )}
+      >
+        {glyph(18)}
+        <span className="min-w-0 flex-1 truncate">{label}</span>
+        {trailing &&
+          (Array.isArray(trailing) ? (
+            <span className="flex shrink-0 flex-col items-end font-mono text-[10px] leading-[12px] tabular-nums text-fg-3">
+              {trailing.map((line, i) => (
+                <span key={i}>{line}</span>
+              ))}
+            </span>
+          ) : (
+            <span className="shrink-0 font-mono text-badge tabular-nums text-fg-3">
+              {trailing}
+            </span>
+          ))}
+      </button>
+    </HoverTip>
   );
 }
 

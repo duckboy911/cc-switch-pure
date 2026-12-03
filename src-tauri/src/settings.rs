@@ -1,4 +1,5 @@
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -22,7 +23,7 @@ fn default_true() -> bool {
     true
 }
 
-/// 主页面可见应用配置（仅 Claude Code 与 Codex）
+/// 主页面可见应用配置
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct VisibleApps {
@@ -30,6 +31,12 @@ pub struct VisibleApps {
     pub claude: bool,
     #[serde(default = "default_true")]
     pub codex: bool,
+    #[serde(default = "default_true")]
+    pub pi: bool,
+    #[serde(default = "default_true")]
+    pub dsh: bool,
+    #[serde(default = "default_true")]
+    pub zcode: bool,
 }
 
 impl Default for VisibleApps {
@@ -37,6 +44,9 @@ impl Default for VisibleApps {
         Self {
             claude: true,
             codex: true,
+            pi: true,
+            dsh: true,
+            zcode: true,
         }
     }
 }
@@ -47,6 +57,9 @@ impl VisibleApps {
         match app {
             AppType::Claude => self.claude,
             AppType::Codex => self.codex,
+            AppType::Pi => self.pi,
+            AppType::Dsh => self.dsh,
+            AppType::ZCode => self.zcode,
         }
     }
 }
@@ -92,6 +105,43 @@ impl CodexQuotaProtection {
     }
 }
 
+/// 用量金额的显示方式。只影响显示：库里的费用一律是美元，按 `exchange_rates`
+/// （或自动获取到的 `auto_exchange_rates`）换算后显示；值的合法性（认不认得币种、
+/// 汇率是否为正数）由前端兜底。
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct UsageDisplaySettings {
+    /// 显示币种（"USD" / "CNY" / "JPY" 等，见前端 `DISPLAY_CURRENCIES`），缺省为 USD
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub currency: Option<String>,
+    /// 1 美元折多少目标币种，按币种存：换回 USD 再换回来，填过的汇率还在
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub exchange_rates: BTreeMap<String, f64>,
+    /// 侧栏「今日」显示哪几项（"cost" / "tokens" / "requests" / "hitRate"，最多两项），
+    /// 缺省只显示金额；空列表＝不显示，所以空列表也要写进文件
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sidebar_today_items: Option<Vec<String>>,
+    /// 请求日志的列显隐：只存用户改过的列（列 id → 是否显示），没写的按各列默认值，
+    /// 以后新加的列也按它自己的默认值出现
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub request_log_columns: BTreeMap<String, bool>,
+    /// 用量趋势图的样式（"bar" / "area"），缺省为柱形图
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trend_chart_type: Option<String>,
+    /// 汇率来源："auto" 自动获取（每日更新）/"manual" 手动填写，缺省按 manual
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rate_source: Option<String>,
+    /// 自动获取到的汇率，按币种存；和手填的 `exchange_rates` 分开，切回手动不丢手填值
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub auto_exchange_rates: BTreeMap<String, f64>,
+    /// 上次成功取到汇率的时间（毫秒时间戳）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rate_fetched_at: Option<i64>,
+    /// 上次取到汇率的实际数据源，界面署名用（open.er-api.com / floatrates.com）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rate_provider: Option<String>,
+}
+
 /// 支持的界面语言代码
 pub(crate) const LANGUAGES: &[&str] = &["zh", "zh-TW", "en", "de", "ja", "ko", "ru", "tr"];
 
@@ -114,6 +164,15 @@ pub struct AppSettings {
     /// User has confirmed the local proxy first-run notice
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub proxy_confirmed: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usage_dashboard_refresh_interval_ms: Option<u32>,
+    /// 用量金额的显示币种与汇率（只影响显示）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usage_display: Option<UsageDisplaySettings>,
+    /// 会话用量自动扫描开关（默认开启=自动模式）。关闭后停止后台定时扫描
+    /// 各客户端会话日志，仅在用户点击"立即同步"时手动扫描。
+    #[serde(default = "default_true")]
+    pub session_auto_sync_enabled: bool,
     /// Whether to show the failover toggle independently on the main page
     #[serde(default)]
     pub enable_failover_toggle: bool,
@@ -173,6 +232,14 @@ pub struct AppSettings {
     pub claude_config_dir: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub codex_config_dir: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pi_config_dir: Option<String>,
+    /// DeepSeek Harness 主目录（相当于 `DSH_HOME`，优先于环境变量）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dsh_config_dir: Option<String>,
+    /// ZCode 配置根目录（相当于 `~/.zcode`）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub zcode_config_dir: Option<String>,
 
     // ===== 当前供应商 ID（设备级）=====
     /// 当前 Claude 供应商 ID（本地存储，优先于数据库 is_current）
@@ -181,6 +248,9 @@ pub struct AppSettings {
     /// 当前 Codex 供应商 ID（本地存储，优先于数据库 is_current）
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub current_provider_codex: Option<String>,
+    /// 当前 ZCode 供应商 ID（本地存储，保持结构一致）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub current_provider_zcode: Option<String>,
 
     // ===== 本地路由（设备级）=====
     /// 写给客户端的代理主机（IP 或主机名），空/未设时按监听地址推（`0.0.0.0` → `127.0.0.1`）
@@ -211,6 +281,9 @@ impl Default for AppSettings {
             enable_local_proxy: false,
             enable_stack_mode: false,
             proxy_confirmed: None,
+            usage_dashboard_refresh_interval_ms: None,
+            usage_display: None,
+            session_auto_sync_enabled: true,
             enable_failover_toggle: false,
             show_provider_search: true,
             preserve_codex_official_auth_on_switch: false,
@@ -231,8 +304,12 @@ impl Default for AppSettings {
             app_order: None,
             claude_config_dir: None,
             codex_config_dir: None,
+            pi_config_dir: None,
+            dsh_config_dir: None,
+            zcode_config_dir: None,
             current_provider_claude: None,
             current_provider_codex: None,
+            current_provider_zcode: None,
             proxy_client_host: None,
             backup_interval_hours: None,
             backup_retain_count: None,
@@ -252,7 +329,13 @@ impl AppSettings {
     }
 
     fn normalize_paths(&mut self) {
-        for dir in [&mut self.claude_config_dir, &mut self.codex_config_dir] {
+        for dir in [
+            &mut self.claude_config_dir,
+            &mut self.codex_config_dir,
+            &mut self.pi_config_dir,
+            &mut self.dsh_config_dir,
+            &mut self.zcode_config_dir,
+        ] {
             *dir = dir
                 .as_deref()
                 .map(str::trim)
@@ -546,8 +629,19 @@ pub fn get_override_dir(app: &AppType) -> Option<PathBuf> {
     let dir = match app {
         AppType::Claude => &settings.claude_config_dir,
         AppType::Codex => &settings.codex_config_dir,
+        AppType::Pi => &settings.pi_config_dir,
+        AppType::Dsh => &settings.dsh_config_dir,
+        AppType::ZCode => &settings.zcode_config_dir,
     };
     dir.as_deref().map(resolve_override_path)
+}
+
+/// ZCode 配置根目录覆盖（相当于 `~/.zcode`）
+pub fn get_zcode_override_dir() -> Option<PathBuf> {
+    read_settings()
+        .zcode_config_dir
+        .as_deref()
+        .map(resolve_override_path)
 }
 
 pub fn preserve_codex_official_auth_on_switch() -> bool {
@@ -604,6 +698,8 @@ pub fn get_current_provider(app_type: &AppType) -> Option<String> {
     match app_type {
         AppType::Claude => settings.current_provider_claude.clone(),
         AppType::Codex => settings.current_provider_codex.clone(),
+        AppType::ZCode => settings.current_provider_zcode.clone(),
+        AppType::Pi | AppType::Dsh => None,
     }
 }
 
@@ -613,6 +709,8 @@ pub fn set_current_provider(app_type: &AppType, id: Option<&str>) -> Result<(), 
     mutate_settings(|settings| match app_type {
         AppType::Claude => settings.current_provider_claude = id_owned.clone(),
         AppType::Codex => settings.current_provider_codex = id_owned.clone(),
+        AppType::ZCode => settings.current_provider_zcode = id_owned.clone(),
+        AppType::Pi | AppType::Dsh => {}
     })
 }
 
@@ -726,11 +824,51 @@ mod tests {
         let mut settings = AppSettings {
             claude_config_dir: Some("  /tmp/claude  ".to_string()),
             codex_config_dir: Some("   ".to_string()),
+            pi_config_dir: Some("  /tmp/pi  ".to_string()),
+            dsh_config_dir: Some("  /tmp/dsh  ".to_string()),
+            zcode_config_dir: Some(" \t ".to_string()),
             ..Default::default()
         };
         settings.normalize_paths();
         assert_eq!(settings.claude_config_dir.as_deref(), Some("/tmp/claude"));
         assert_eq!(settings.codex_config_dir, None);
+        assert_eq!(settings.pi_config_dir.as_deref(), Some("/tmp/pi"));
+        assert_eq!(settings.dsh_config_dir.as_deref(), Some("/tmp/dsh"));
+        assert_eq!(settings.zcode_config_dir, None);
+    }
+
+    #[test]
+    fn usage_display_round_trips_and_stays_out_of_old_files() {
+        let old: AppSettings = serde_json::from_str("{}").expect("parse empty settings");
+        assert!(old.usage_display.is_none());
+        assert!(old.session_auto_sync_enabled);
+        assert!(old.usage_dashboard_refresh_interval_ms.is_none());
+
+        let settings = AppSettings {
+            usage_dashboard_refresh_interval_ms: Some(30_000),
+            session_auto_sync_enabled: false,
+            usage_display: Some(UsageDisplaySettings {
+                currency: Some("CNY".to_string()),
+                exchange_rates: BTreeMap::from([("CNY".to_string(), 7.25)]),
+                sidebar_today_items: Some(vec!["cost".to_string(), "tokens".to_string()]),
+                request_log_columns: BTreeMap::from([("latency".to_string(), false)]),
+                trend_chart_type: Some("area".to_string()),
+                rate_source: Some("auto".to_string()),
+                auto_exchange_rates: BTreeMap::from([("CNY".to_string(), 7.2)]),
+                rate_fetched_at: Some(1_700_000_000_000),
+                rate_provider: Some("open.er-api.com".to_string()),
+            }),
+            ..Default::default()
+        };
+        let encoded = serde_json::to_value(&settings).expect("serialize");
+        assert_eq!(encoded["usageDashboardRefreshIntervalMs"], 30_000);
+        assert_eq!(encoded["sessionAutoSyncEnabled"], false);
+        assert_eq!(encoded["usageDisplay"]["currency"], "CNY");
+
+        let decoded: AppSettings = serde_json::from_value(encoded).expect("deserialize");
+        assert_eq!(decoded.usage_display, settings.usage_display);
+        assert_eq!(decoded.usage_dashboard_refresh_interval_ms, Some(30_000));
+        assert!(!decoded.session_auto_sync_enabled);
     }
 
     #[test]

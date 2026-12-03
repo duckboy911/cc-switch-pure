@@ -115,6 +115,7 @@ pub fn get_adapter(app_type: &AppType) -> Option<Box<dyn ProviderAdapter>> {
     Some(match app_type {
         AppType::Claude => Box::new(ClaudeAdapter::new()),
         AppType::Codex => Box::new(CodexAdapter::new()),
+        AppType::Pi | AppType::Dsh | AppType::ZCode => return None,
     })
 }
 

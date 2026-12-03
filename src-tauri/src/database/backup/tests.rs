@@ -25,30 +25,22 @@ async fn wal_import_and_restore_keep_pragmas_and_invalidate_cached_reads() {
             r#"{"enabled":true,"filterToolResults":true}"#,
         )
         .unwrap();
-    let mut cfg = source
-        .get_proxy_config_for_app(&AppType::Claude)
+    source
+        .set_pricing_model_source(&AppType::Claude, "request")
         .await
         .unwrap();
-    cfg.max_retries = 9;
-    source.update_proxy_config_for_app(cfg).await.unwrap();
     let snapshot = source.backup_database_file().unwrap().unwrap();
     assert!(!db.get_privacy_filter_config().unwrap().enabled);
     assert_eq!(
-        db.get_proxy_config_for_app(&AppType::Claude)
-            .await
-            .unwrap()
-            .max_retries,
-        6
+        db.get_pricing_model_source(&AppType::Claude).await.unwrap(),
+        "response"
     );
     db.import_sql_string(&source.export_sql_string().unwrap())
         .unwrap();
     assert!(db.get_privacy_filter_config().unwrap().enabled);
     assert_eq!(
-        db.get_proxy_config_for_app(&AppType::Claude)
-            .await
-            .unwrap()
-            .max_retries,
-        9
+        db.get_pricing_model_source(&AppType::Claude).await.unwrap(),
+        "request"
     );
     db.set_setting(
         "privacy_filter_config",
@@ -687,7 +679,11 @@ fn sql_file_api_round_trips_existing_export_behavior() -> Result<(), AppError> {
         conn.execute_batch(
             "INSERT INTO providers (id, app_type, name, settings_config, meta)
                  VALUES ('file-provider', 'claude', 'File Provider', '{}', '{}');
-                 INSERT INTO settings (key, value) VALUES ('file-marker', 'present');",
+                 INSERT INTO proxy_request_logs (
+                     request_id, provider_id, app_type, model,
+                     input_tokens, output_tokens, total_cost_usd,
+                     latency_ms, status_code, created_at
+                 ) VALUES ('file-request', 'file-provider', 'claude', 'claude-file', 5, 3, '0', 10, 200, 1);",
         )?;
     }
 
@@ -711,12 +707,12 @@ fn sql_file_api_round_trips_existing_export_behavior() -> Result<(), AppError> {
         .query_map([], |row| row.get::<_, String>(0))?
         .collect::<Result<Vec<_>, _>>()?;
     assert_eq!(providers, vec!["file-provider"]);
-    let marker: String = conn.query_row(
-        "SELECT value FROM settings WHERE key = 'file-marker'",
+    let request_exists: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM proxy_request_logs WHERE request_id = 'file-request')",
         [],
         |row| row.get(0),
     )?;
-    assert_eq!(marker, "present");
+    assert!(request_exists, "文件 API 必须完整恢复导出数据");
     Ok(())
 }
 

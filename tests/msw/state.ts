@@ -42,11 +42,17 @@ const createDefaultProviders = (): ProvidersByApp => ({
       createdAt: Date.now() + 1,
     },
   },
+  pi: {},
+  dsh: {},
+  zcode: {},
 });
 
 const createDefaultCurrent = (): CurrentProviderState => ({
   claude: "claude-1",
   codex: "codex-1",
+  pi: "",
+  dsh: "",
+  zcode: "",
 });
 
 let providers = createDefaultProviders();

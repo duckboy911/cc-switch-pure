@@ -7,6 +7,7 @@ pub mod providers;
 pub mod providers_seed;
 pub mod proxy;
 pub mod settings;
+pub mod usage_rollup;
 
 pub use failover::FailoverQueueItem;
 

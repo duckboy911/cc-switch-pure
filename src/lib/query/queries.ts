@@ -34,6 +34,7 @@ export interface ProvidersQueryData {
 
 export interface UseProvidersQueryOptions {
   isProxyRunning?: boolean;
+  enabled?: boolean;
 }
 
 export const providersQueryOptions = (appId: AppId) => ({
@@ -66,10 +67,11 @@ export const useProvidersQuery = (
   appId: AppId,
   options?: UseProvidersQueryOptions,
 ): UseQueryResult<ProvidersQueryData> => {
-  const { isProxyRunning = false } = options || {};
+  const { isProxyRunning = false, enabled = true } = options || {};
 
   return useQuery({
     ...providersQueryOptions(appId),
+    enabled,
     refetchInterval: isProxyRunning ? 10000 : false,
   });
 };

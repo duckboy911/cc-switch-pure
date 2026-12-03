@@ -33,6 +33,7 @@ interface AddProviderDialogProps {
   appId: AppId;
   onSubmit: (
     provider: Omit<Provider, "id"> & {
+      providerKey?: string;
       editorSave?: ProviderEditorSave;
     },
   ) => Promise<void> | void;
@@ -83,6 +84,36 @@ export function AddProviderDialog({
     (submitting: boolean) => {
       if (currentFormSessionToken.current === formSessionToken) {
         setFormSubmittingState({ token: formSessionToken, submitting });
+      }
+    },
+    [formSessionToken],
+  );
+  const [formSubmitReadyState, setFormSubmitReadyState] = useState({
+    token: formSessionToken,
+    ready: true,
+  });
+  const isFormSubmitReady =
+    formSubmitReadyState.token === formSessionToken
+      ? formSubmitReadyState.ready
+      : true;
+  const handleSubmitReadyChange = useCallback(
+    (ready: boolean) => {
+      if (currentFormSessionToken.current === formSessionToken) {
+        setFormSubmitReadyState({ token: formSessionToken, ready });
+      }
+    },
+    [formSessionToken],
+  );
+  const [accountLoginState, setAccountLoginState] = useState({
+    token: formSessionToken,
+    active: false,
+  });
+  const isAccountLogin =
+    accountLoginState.token === formSessionToken && accountLoginState.active;
+  const handleAccountLoginChange = useCallback(
+    (active: boolean) => {
+      if (currentFormSessionToken.current === formSessionToken) {
+        setAccountLoginState({ token: formSessionToken, active });
       }
     },
     [formSessionToken],
@@ -183,7 +214,7 @@ export function AddProviderDialog({
         unknown
       >;
 
-      const providerData: Omit<Provider, "id"> = {
+      const providerData: Omit<Provider, "id"> & { providerKey?: string } = {
         name: values.name.trim(),
         notes: values.notes?.trim() || undefined,
         websiteUrl: values.websiteUrl?.trim() || undefined,
@@ -192,6 +223,7 @@ export function AddProviderDialog({
         iconColor: values.iconColor?.trim() || undefined,
         ...(values.presetCategory ? { category: values.presetCategory } : {}),
         ...(values.meta ? { meta: values.meta } : {}),
+        ...(values.providerKey ? { providerKey: values.providerKey } : {}),
       };
 
       const hasCustomEndpoints =
@@ -250,6 +282,13 @@ export function AddProviderDialog({
             if (extractedBaseUrl) {
               addUrl(extractedBaseUrl);
             }
+          }
+        } else if (appId === "zcode") {
+          const options = parsedConfig.options as
+            | { baseURL?: string }
+            | undefined;
+          if (options?.baseURL) {
+            addUrl(options.baseURL);
           }
         }
 
@@ -310,7 +349,7 @@ export function AddProviderDialog({
   }, [open, waitingForClaudeBase, appId]);
 
   const footer =
-    step === "form" ? (
+    step === "form" && !isAccountLogin ? (
       <>
         <Button
           type="button"
@@ -325,7 +364,7 @@ export function AddProviderDialog({
           form="provider-form"
           variant="solid"
           size="regular"
-          disabled={isFormSubmitting}
+          disabled={isFormSubmitting || !isFormSubmitReady}
         >
           {isFormSubmitting && <Loader2 className="h-4 w-4 animate-spin" />}
           {t("common.add")}
@@ -343,6 +382,8 @@ export function AddProviderDialog({
       onSubmit={handleSubmit}
       onCancel={closeDialog}
       onSubmittingChange={handleSubmittingChange}
+      onSubmitReadyChange={handleSubmitReadyChange}
+      onAccountLoginChange={handleAccountLoginChange}
       showButtons={false}
       claudeLiveBase={
         appId === "claude" ? (claudeLiveBase ?? undefined) : undefined

@@ -1,9 +1,19 @@
 pub mod backup_storage;
 pub mod config;
+pub mod dsh_account;
+pub mod exchange_rates;
 pub mod model_fetch;
+pub mod model_pricing;
+pub mod pi_state;
 pub mod provider;
 pub mod proxy;
+pub mod session_usage;
+pub mod session_usage_codex;
+pub mod session_usage_dsh;
+pub mod session_usage_pi;
+pub mod session_usage_zcode;
 pub mod sql_helpers;
+pub mod usage_stats;
 
 pub use config::ConfigService;
 pub use provider::{ProviderService, ProviderSortUpdate, SwitchResult};

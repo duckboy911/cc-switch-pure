@@ -1035,7 +1035,7 @@ data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_1\",\"status\
     }
 
     #[tokio::test]
-    async fn codex_images_generation_aliases_forward() {
+    async fn codex_images_generation_aliases_forward_and_record_usage() {
         let captured = Arc::new(Mutex::new(Vec::<CapturedRequest>::new()));
         let mock_app = Router::new().route(
             "/v1/images/generations",
@@ -1137,6 +1137,35 @@ data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_1\",\"status\
             );
         }
 
+        let (log_count, input_tokens, output_tokens): (i64, i64, i64) =
+            tokio::time::timeout(std::time::Duration::from_secs(2), async {
+                loop {
+                    let totals = {
+                        let conn = crate::database::lock_conn!(db.conn);
+                        match conn.query_row(
+                            "SELECT COUNT(*), COALESCE(SUM(input_tokens), 0), COALESCE(SUM(output_tokens), 0)
+                             FROM proxy_request_logs WHERE provider_id = ?1",
+                            ["images-api-upstream"],
+                            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                        ) {
+                            Ok(totals) => totals,
+                            Err(error) => panic!("query images usage logs: {error}"),
+                        }
+                    };
+
+                    if totals.0 == aliases.len() as i64 {
+                        break Ok::<_, crate::error::AppError>(totals);
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("images usage logs were not recorded")
+            .expect("read images usage logs");
+        assert_eq!(log_count, aliases.len() as i64);
+        assert_eq!(input_tokens, 7 * aliases.len() as i64);
+        assert_eq!(output_tokens, 11 * aliases.len() as i64);
+
         let mut full_url_provider = Provider::with_id(
             "images-api-full-url".to_string(),
             "Images API Full URL".to_string(),
@@ -1210,7 +1239,9 @@ data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_1\",\"status\
     }
 
     #[tokio::test]
-    async fn codex_images_edit_aliases_forward() {
+    async fn codex_images_edit_aliases_forward_and_record_usage() {
+        // Real Images API responses carry `input_tokens_details` with text/image
+        // splits; the shared Codex usage parser must tolerate them.
         const UPSTREAM_BODY: &str = r#"{"created":1,"data":[{"b64_json":"ZWRpdA=="}],"usage":{"input_tokens":13,"output_tokens":17,"total_tokens":30,"input_tokens_details":{"text_tokens":5,"image_tokens":8}}}"#;
         const IMAGE_DATA_URL: &str = "data:image/png;base64,Zm9v";
 
@@ -1315,6 +1346,35 @@ data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_1\",\"status\
                 "alias {path}"
             );
         }
+
+        let (log_count, input_tokens, output_tokens): (i64, i64, i64) =
+            tokio::time::timeout(std::time::Duration::from_secs(2), async {
+                loop {
+                    let totals = {
+                        let conn = crate::database::lock_conn!(db.conn);
+                        match conn.query_row(
+                            "SELECT COUNT(*), COALESCE(SUM(input_tokens), 0), COALESCE(SUM(output_tokens), 0)
+                             FROM proxy_request_logs WHERE provider_id = ?1",
+                            ["images-edit-upstream"],
+                            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                        ) {
+                            Ok(totals) => totals,
+                            Err(error) => panic!("query images edit usage logs: {error}"),
+                        }
+                    };
+
+                    if totals.0 == aliases.len() as i64 {
+                        break Ok::<_, crate::error::AppError>(totals);
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("images edit usage logs were not recorded")
+            .expect("read images edit usage logs");
+        assert_eq!(log_count, aliases.len() as i64);
+        assert_eq!(input_tokens, 13 * aliases.len() as i64);
+        assert_eq!(output_tokens, 17 * aliases.len() as i64);
 
         // A full URL pasted for the sibling generations route must derive
         // `/images/edits` instead of posting edit payloads to generations.

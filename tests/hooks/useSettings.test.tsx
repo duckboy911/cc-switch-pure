@@ -73,6 +73,9 @@ const createDirectorySettingsMock = (
     appConfig: "/home/mock/.cc-switch",
     claude: "/default/claude",
     codex: "/default/codex",
+    pi: "/default/pi",
+    dsh: "/default/dsh",
+    zcode: "/default/zcode",
   },
   isLoading: false,
   initialAppConfigDir: undefined,
@@ -261,6 +264,9 @@ describe("useSettings hook", () => {
     expect(directorySettingsMock.resetAllDirectories).toHaveBeenCalledWith({
       claude: "/server/claude",
       codex: undefined,
+      pi: undefined,
+      dsh: undefined,
+      zcode: undefined,
     });
     expect(metadataMock.setRequiresRestart).toHaveBeenCalledWith(false);
   });

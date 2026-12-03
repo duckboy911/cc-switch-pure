@@ -1,6 +1,6 @@
 //! JSON → SQLite 数据迁移
 //!
-//! 将旧版 config.json (MultiAppConfig) 中的 Claude / Codex 数据迁移到 SQLite 数据库。
+//! 将旧版 config.json (MultiAppConfig) 中的供应商与配置数据迁移到 SQLite 数据库。
 
 use super::{lock_conn, to_json_string, Database};
 use crate::app_config::MultiAppConfig;
@@ -32,13 +32,13 @@ impl Database {
         Ok(())
     }
 
-    /// 迁移供应商数据（仅 Claude / Codex）
+    /// 迁移供应商数据（Claude / Codex / Pi / DSH / ZCode）
     fn migrate_providers(
         tx: &rusqlite::Transaction<'_>,
         config: &MultiAppConfig,
     ) -> Result<(), AppError> {
         for (app_key, manager) in &config.apps {
-            if !matches!(app_key.as_str(), "claude" | "codex") {
+            if !matches!(app_key.as_str(), "claude" | "codex" | "pi" | "dsh" | "zcode") {
                 continue;
             }
             let app_type = app_key;

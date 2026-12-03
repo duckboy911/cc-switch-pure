@@ -476,5 +476,7 @@ export function loginAccountKey(
   appId: AppId | undefined,
   _preset?: AnyPreset,
 ): string {
-  return appId === "codex" ? "chatgpt" : "claude";
+  if (appId === "codex") return "chatgpt";
+  if (appId === "dsh") return "deepseek";
+  return "claude";
 }

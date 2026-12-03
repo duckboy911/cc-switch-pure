@@ -28,7 +28,7 @@ import {
 } from "./StackSubagentFields";
 
 /** 路由模式改写的客户端文件（确认框里写明，用默认位置）。 */
-const CLIENT_FILE: Record<AppId, string> = {
+const CLIENT_FILE: Partial<Record<AppId, string>> = {
   claude: "~/.claude/settings.json",
   codex: "~/.codex/config.toml",
 };

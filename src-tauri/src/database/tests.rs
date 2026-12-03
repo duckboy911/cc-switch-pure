@@ -7,7 +7,7 @@ use serde_json::json;
 use std::collections::HashMap;
 
 #[test]
-fn schema_creates_only_the_six_core_tables() -> Result<(), AppError> {
+fn schema_creates_all_eleven_tables() -> Result<(), AppError> {
     let db = Database::memory().expect("memory db");
     let conn = lock_conn!(db.conn);
 
@@ -25,12 +25,17 @@ fn schema_creates_only_the_six_core_tables() -> Result<(), AppError> {
     assert_eq!(
         tables,
         vec![
+            "model_pricing",
             "provider_endpoints",
             "provider_health",
             "providers",
             "proxy_config",
             "proxy_live_backup",
+            "proxy_request_logs",
+            "session_log_sync",
+            "session_usage_dedup",
             "settings",
+            "usage_daily_rollups",
         ]
     );
 
@@ -42,6 +47,123 @@ fn schema_creates_only_the_six_core_tables() -> Result<(), AppError> {
         .collect::<Result<Vec<_>, _>>()
         .unwrap();
     assert_eq!(proxy_apps, vec!["claude", "codex"]);
+
+    let pricing_count: i64 = conn
+        .query_row("SELECT COUNT(*) FROM model_pricing", [], |row| row.get(0))
+        .unwrap();
+    assert!(pricing_count > 0, "model_pricing must be seeded");
+    Ok(())
+}
+
+#[test]
+fn schema_migration_upgrades_v1_to_v2() -> Result<(), AppError> {
+    let conn = Connection::open_in_memory().expect("open memory db");
+    // 模拟 v1（v0.1.0 / v0.1.1）数据库：仅含 6 张核心表且 proxy_config 无计费列
+    conn.execute_batch(
+        "CREATE TABLE providers (
+            id TEXT NOT NULL,
+            app_type TEXT NOT NULL,
+            name TEXT NOT NULL,
+            settings_config TEXT NOT NULL,
+            website_url TEXT,
+            category TEXT,
+            created_at INTEGER,
+            sort_index INTEGER,
+            notes TEXT,
+            icon TEXT,
+            icon_color TEXT,
+            meta TEXT NOT NULL DEFAULT '{}',
+            is_current BOOLEAN NOT NULL DEFAULT 0,
+            in_failover_queue BOOLEAN NOT NULL DEFAULT 0,
+            PRIMARY KEY (id, app_type)
+        );
+        CREATE TABLE provider_endpoints (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            provider_id TEXT NOT NULL,
+            app_type TEXT NOT NULL,
+            url TEXT NOT NULL,
+            added_at INTEGER
+        );
+        CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT);
+        CREATE TABLE proxy_config (
+            app_type TEXT PRIMARY KEY CHECK (app_type IN ('claude','codex')),
+            proxy_enabled INTEGER NOT NULL DEFAULT 0,
+            listen_address TEXT NOT NULL DEFAULT '127.0.0.1',
+            listen_port INTEGER NOT NULL DEFAULT 15721,
+            enable_logging INTEGER NOT NULL DEFAULT 1,
+            enabled INTEGER NOT NULL DEFAULT 0,
+            auto_failover_enabled INTEGER NOT NULL DEFAULT 0,
+            max_retries INTEGER NOT NULL DEFAULT 3,
+            streaming_first_byte_timeout INTEGER NOT NULL DEFAULT 60,
+            streaming_idle_timeout INTEGER NOT NULL DEFAULT 120,
+            non_streaming_timeout INTEGER NOT NULL DEFAULT 600,
+            circuit_failure_threshold INTEGER NOT NULL DEFAULT 4,
+            circuit_success_threshold INTEGER NOT NULL DEFAULT 2,
+            circuit_timeout_seconds INTEGER NOT NULL DEFAULT 60,
+            circuit_error_rate_threshold REAL NOT NULL DEFAULT 0.6,
+            circuit_min_requests INTEGER NOT NULL DEFAULT 10,
+            created_at TEXT NOT NULL DEFAULT (datetime('now')),
+            updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+        );
+        INSERT INTO proxy_config (app_type) VALUES ('claude'), ('codex');
+        CREATE TABLE provider_health (
+            provider_id TEXT NOT NULL,
+            app_type TEXT NOT NULL,
+            is_healthy INTEGER NOT NULL DEFAULT 1,
+            consecutive_failures INTEGER NOT NULL DEFAULT 0,
+            last_success_at TEXT,
+            last_failure_at TEXT,
+            last_error TEXT,
+            updated_at TEXT NOT NULL,
+            PRIMARY KEY (provider_id, app_type)
+        );
+        CREATE TABLE proxy_live_backup (
+            app_type TEXT PRIMARY KEY,
+            original_config TEXT NOT NULL,
+            backed_up_at TEXT NOT NULL
+        );
+        PRAGMA user_version = 1;",
+    )
+    .expect("create v1 schema");
+
+    Database::apply_schema_migrations_on_conn(&conn)?;
+    assert_eq!(Database::get_user_version(&conn)?, SCHEMA_VERSION);
+
+    for table in [
+        "proxy_request_logs",
+        "model_pricing",
+        "usage_daily_rollups",
+        "session_log_sync",
+        "session_usage_dedup",
+    ] {
+        assert!(
+            Database::table_exists(&conn, table)?,
+            "missing v2 usage table {table}"
+        );
+    }
+
+    assert!(Database::has_column(
+        &conn,
+        "proxy_config",
+        "default_cost_multiplier"
+    )?);
+    assert!(Database::has_column(
+        &conn,
+        "proxy_config",
+        "pricing_model_source"
+    )?);
+
+    let (multiplier, source): (String, String) = conn.query_row(
+        "SELECT default_cost_multiplier, pricing_model_source FROM proxy_config WHERE app_type = 'claude'",
+        [],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )?;
+    assert_eq!(multiplier, "1");
+    assert_eq!(source, "response");
+
+    let pricing_count: i64 =
+        conn.query_row("SELECT COUNT(*) FROM model_pricing", [], |row| row.get(0))?;
+    assert!(pricing_count > 0, "v1 -> v2 migration must seed model_pricing");
     Ok(())
 }
 

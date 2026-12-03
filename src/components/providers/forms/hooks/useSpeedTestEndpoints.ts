@@ -2,12 +2,13 @@ import { useMemo } from "react";
 import type { AppId } from "@/lib/api";
 import type { ProviderPreset } from "@/config/claudeProviderPresets";
 import type { CodexProviderPreset } from "@/config/codexProviderPresets";
+import type { ZCodeProviderPreset } from "@/config/zcodeProviderPresets";
 import type { ProviderMeta, EndpointCandidate } from "@/types";
 import { extractCodexBaseUrl } from "@/utils/codexConfigUtils";
 
 type PresetEntry = {
   id: string;
-  preset: ProviderPreset | CodexProviderPreset;
+  preset: ProviderPreset | CodexProviderPreset | ZCodeProviderPreset;
 };
 
 interface UseSpeedTestEndpointsProps {
@@ -16,6 +17,7 @@ interface UseSpeedTestEndpointsProps {
   presetEntries: PresetEntry[];
   baseUrl: string;
   codexBaseUrl: string;
+  zcodeBaseUrl?: string;
   initialData?: {
     settingsConfig?: Record<string, unknown>;
     meta?: ProviderMeta;
@@ -31,6 +33,7 @@ export function useSpeedTestEndpoints({
   presetEntries,
   baseUrl,
   codexBaseUrl,
+  zcodeBaseUrl = "",
   initialData,
 }: UseSpeedTestEndpointsProps) {
   const claudeEndpoints = useMemo<EndpointCandidate[]>(() => {
@@ -116,5 +119,42 @@ export function useSpeedTestEndpoints({
     return Array.from(map.values());
   }, [appId, codexBaseUrl, initialData, selectedPresetId, presetEntries]);
 
-  return appId === "codex" ? codexEndpoints : claudeEndpoints;
+  const zcodeEndpoints = useMemo<EndpointCandidate[]>(() => {
+    if (appId !== "zcode") return [];
+
+    const map = new Map<string, EndpointCandidate>();
+    const add = (url?: string, isCustom = false) => {
+      if (!url) return;
+      const sanitized = url.trim().replace(/\/+$/, "");
+      if (!sanitized || map.has(sanitized)) return;
+      map.set(sanitized, { url: sanitized, isCustom });
+    };
+
+    if (zcodeBaseUrl) {
+      add(zcodeBaseUrl);
+    }
+
+    if (initialData && typeof initialData.settingsConfig === "object") {
+      const options = (
+        initialData.settingsConfig as { options?: { baseURL?: string } }
+      ).options;
+      if (typeof options?.baseURL === "string") {
+        add(options.baseURL);
+      }
+    }
+
+    if (selectedPresetId && selectedPresetId !== "custom") {
+      const entry = presetEntries.find((item) => item.id === selectedPresetId);
+      if (entry) {
+        const preset = entry.preset as ZCodeProviderPreset;
+        add(preset.settingsConfig?.options?.baseURL);
+      }
+    }
+
+    return Array.from(map.values());
+  }, [appId, zcodeBaseUrl, initialData, selectedPresetId, presetEntries]);
+
+  if (appId === "codex") return codexEndpoints;
+  if (appId === "zcode") return zcodeEndpoints;
+  return claudeEndpoints;
 }

@@ -3,6 +3,9 @@ import { useQueries } from "@tanstack/react-query";
 import type { AppId } from "@/lib/api";
 import { useProxyStatusQuery } from "@/lib/query/proxy";
 import { proxyApi } from "@/lib/api/proxy";
+import { useUsageSummary } from "@/lib/query/usage";
+import { parseFiniteNumber } from "@/components/usage/format";
+import type { UsageRangeSelection } from "@/types/usage";
 import type { AppMode } from "@/types/proxy";
 import { ROUTE_MODE_APP_IDS, appHas } from "@/config/appSpecs";
 
@@ -12,8 +15,10 @@ export interface AppNavStatus {
   alert: boolean;
 }
 
+const TODAY: UsageRangeSelection = { preset: "today" };
+
 /**
- * 侧栏需要的状态：每个应用的模式标签和代理服务状态。
+ * 侧栏需要的状态：每个应用的模式标签、代理服务状态与今日用量概览。
  */
 export function useSidebarStatus() {
   const { data: proxyStatus } = useProxyStatusQuery();
@@ -23,6 +28,9 @@ export function useSidebarStatus() {
       queryFn: () => proxyApi.getAppMode(app),
       staleTime: 30_000,
     })),
+  });
+  const { data: todaySummary } = useUsageSummary(TODAY, undefined, {
+    refetchInterval: 60_000,
   });
 
   const serviceRunning = proxyStatus?.running ?? false;
@@ -46,9 +54,18 @@ export function useSidebarStatus() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [proxyStatus, serviceRunning, modeKey]);
 
+  const todayCost = parseFiniteNumber(todaySummary?.totalCost) ?? 0;
+  const todayTokens = todaySummary?.realTotalTokens ?? 0;
+  const todayRequests = todaySummary?.totalRequests ?? 0;
+  const todayHitRate = todaySummary?.cacheHitRate ?? 0;
+
   return {
     appStatus,
     proxyRunning: serviceRunning,
     proxyStatus,
+    todayCost,
+    todayTokens,
+    todayRequests,
+    todayHitRate,
   };
 }

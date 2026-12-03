@@ -426,6 +426,9 @@ async fn write_proxy(
             }
             unchanged
         }
+        AppType::Pi | AppType::Dsh | AppType::ZCode => {
+            return Err(format!("{} 不支持本地代理模式", app.as_str()));
+        }
     };
     Ok(!unchanged)
 }
@@ -477,6 +480,9 @@ fn write_direct(
                 log::warn!("写回直连的 Codex 配置失败，只清空关键字段: {error}");
                 write_one(None, pending_target).map_err(err)?;
             }
+        }
+        AppType::Pi | AppType::Dsh | AppType::ZCode => {
+            return Err(format!("{} 不支持本地代理模式", app.as_str()));
         }
     }
     Ok(())
@@ -1090,7 +1096,7 @@ impl StackWriteError {
 fn check_stack_member(app: &AppType, provider: &Provider) -> Result<(), String> {
     let official = match app {
         AppType::Codex => codex_direct::is_official(provider),
-        AppType::Claude => provider.has_official_category(),
+        _ => provider.has_official_category(),
     };
     if official {
         return Err(

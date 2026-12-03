@@ -11,6 +11,9 @@ use crate::provider::ProviderManager;
 pub enum AppType {
     Claude,
     Codex,
+    Pi,
+    Dsh,
+    ZCode,
 }
 
 /// 一个应用支持哪些功能。每个应用都在 [`AppType::spec`] 里写全每一项，新增应用时漏写
@@ -48,6 +51,27 @@ impl AppType {
                 route_mode: true,
                 stack: true,
             },
+            AppType::Pi => AppSpec {
+                id: "pi",
+                additive: true,
+                local_proxy: false,
+                route_mode: false,
+                stack: false,
+            },
+            AppType::Dsh => AppSpec {
+                id: "dsh",
+                additive: true,
+                local_proxy: false,
+                route_mode: false,
+                stack: false,
+            },
+            AppType::ZCode => AppSpec {
+                id: "zcode",
+                additive: true,
+                local_proxy: false,
+                route_mode: false,
+                stack: false,
+            },
         }
     }
 
@@ -60,11 +84,20 @@ impl AppType {
         match self {
             AppType::Claude => "Claude Code",
             AppType::Codex => "Codex",
+            AppType::Pi => "Pi",
+            AppType::Dsh => "DeepSeek Harness",
+            AppType::ZCode => "ZCode",
         }
     }
 
     /// 所有应用，按默认顺序
-    pub const ALL: [AppType; 2] = [AppType::Claude, AppType::Codex];
+    pub const ALL: [AppType; 5] = [
+        AppType::Claude,
+        AppType::Codex,
+        AppType::Pi,
+        AppType::Dsh,
+        AppType::ZCode,
+    ];
 
     pub fn all() -> impl Iterator<Item = AppType> {
         Self::ALL.into_iter()
@@ -110,10 +143,13 @@ impl FromStr for AppType {
         match normalized.as_str() {
             "claude" => Ok(AppType::Claude),
             "codex" => Ok(AppType::Codex),
+            "pi" => Ok(AppType::Pi),
+            "dsh" | "deepseek-harness" => Ok(AppType::Dsh),
+            "zcode" | "z-code" | "z_code" => Ok(AppType::ZCode),
             other => Err(AppError::localized(
                 "unsupported_app",
-                format!("不支持的应用标识: '{other}'。可选值: claude, codex。"),
-                format!("Unsupported app id: '{other}'. Allowed: claude, codex."),
+                format!("不支持的应用标识: '{other}'。可选值: claude, codex, pi, dsh, zcode。"),
+                format!("Unsupported app id: '{other}'. Allowed: claude, codex, pi, dsh, zcode."),
             )),
         }
     }
@@ -134,7 +170,7 @@ pub struct CommonConfigSnippets {
 pub struct MultiAppConfig {
     #[serde(default = "default_version")]
     pub version: u32,
-    /// 应用管理器（claude / codex）
+    /// 应用管理器（claude / codex / pi / dsh / zcode）
     #[serde(flatten)]
     pub apps: HashMap<String, ProviderManager>,
     /// 通用配置片段（按应用分治）
@@ -152,8 +188,9 @@ fn default_version() -> u32 {
 impl Default for MultiAppConfig {
     fn default() -> Self {
         let mut apps = HashMap::new();
-        apps.insert("claude".to_string(), ProviderManager::default());
-        apps.insert("codex".to_string(), ProviderManager::default());
+        for app in AppType::all() {
+            apps.insert(app.as_str().to_string(), ProviderManager::default());
+        }
 
         Self {
             version: 2,
@@ -194,7 +231,7 @@ impl MultiAppConfig {
             ));
         }
 
-        // 只保留 Claude / Codex 及顶层已知字段，避免旧版配置文件中的额外应用/块干扰 flatten 解析
+        // 只保留已知应用及顶层字段，避免旧版配置文件中的额外应用/块干扰 flatten 解析
         let filtered_value = match value {
             serde_json::Value::Object(mut map) => {
                 map.retain(|k, _| {
@@ -203,6 +240,9 @@ impl MultiAppConfig {
                         "version"
                             | "claude"
                             | "codex"
+                            | "pi"
+                            | "dsh"
+                            | "zcode"
                             | "common_config_snippets"
                             | "claude_common_config_snippet"
                     )
@@ -277,18 +317,45 @@ mod tests {
     use serial_test::serial;
 
     #[test]
-    fn app_type_roundtrips_claude_and_codex_only() {
-        assert_eq!(AppType::ALL, [AppType::Claude, AppType::Codex]);
+    fn app_type_roundtrips_supported_apps_only() {
+        assert_eq!(
+            AppType::ALL,
+            [
+                AppType::Claude,
+                AppType::Codex,
+                AppType::Pi,
+                AppType::Dsh,
+                AppType::ZCode,
+            ]
+        );
         for app in AppType::all() {
             assert_eq!(app.as_str().parse::<AppType>().unwrap(), app);
+            assert_eq!(app.to_string(), app.as_str());
+        }
+        for app in [AppType::Claude, AppType::Codex] {
             assert!(app.spec().local_proxy);
             assert!(app.spec().route_mode);
             assert!(app.spec().stack);
             assert!(!app.spec().additive);
         }
+        for app in [AppType::Pi, AppType::Dsh, AppType::ZCode] {
+            assert!(app.spec().additive);
+            assert!(!app.spec().local_proxy);
+            assert!(!app.spec().route_mode);
+            assert!(!app.spec().stack);
+        }
         assert_eq!("CLAUDE".parse::<AppType>().unwrap(), AppType::Claude);
         assert_eq!(" codex ".parse::<AppType>().unwrap(), AppType::Codex);
+        assert_eq!("PI".parse::<AppType>().unwrap(), AppType::Pi);
+        assert_eq!("dsh".parse::<AppType>().unwrap(), AppType::Dsh);
+        assert_eq!("deepseek-harness".parse::<AppType>().unwrap(), AppType::Dsh);
+        assert_eq!("zcode".parse::<AppType>().unwrap(), AppType::ZCode);
+        assert_eq!("z-code".parse::<AppType>().unwrap(), AppType::ZCode);
+        assert_eq!("z_code".parse::<AppType>().unwrap(), AppType::ZCode);
         assert!("gemini".parse::<AppType>().is_err());
+        assert!("opencode".parse::<AppType>().is_err());
+        assert!("qoder".parse::<AppType>().is_err());
+        assert!("omp".parse::<AppType>().is_err());
         assert!("claude-desktop".parse::<AppType>().is_err());
     }
 
@@ -297,13 +364,31 @@ mod tests {
         let saved = vec!["unknown".to_string(), "codex".to_string()];
         assert_eq!(
             AppType::ordered(Some(&saved)),
-            vec![AppType::Claude, AppType::Codex]
+            vec![
+                AppType::Claude,
+                AppType::Codex,
+                AppType::Pi,
+                AppType::Dsh,
+                AppType::ZCode,
+            ]
         );
 
-        let reversed = vec!["codex".to_string(), "claude".to_string()];
+        let reversed = vec![
+            "zcode".to_string(),
+            "dsh".to_string(),
+            "pi".to_string(),
+            "codex".to_string(),
+            "claude".to_string(),
+        ];
         assert_eq!(
             AppType::ordered(Some(&reversed)),
-            vec![AppType::Codex, AppType::Claude]
+            vec![
+                AppType::ZCode,
+                AppType::Dsh,
+                AppType::Pi,
+                AppType::Codex,
+                AppType::Claude,
+            ]
         );
     }
 
@@ -320,7 +405,8 @@ mod tests {
         .unwrap();
 
         let loaded = MultiAppConfig::load().expect("load config");
-        assert!(loaded.get_manager(&AppType::Claude).is_some());
-        assert!(loaded.get_manager(&AppType::Codex).is_some());
+        for app in AppType::all() {
+            assert!(loaded.get_manager(&app).is_some());
+        }
     }
 }

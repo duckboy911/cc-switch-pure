@@ -32,6 +32,9 @@ function renderSection(
           appConfig: "/home/mock/.cc-switch-pure",
           claude: "/home/mock/.claude",
           codex: "/home/mock/.codex",
+          pi: "/home/mock/.pi/agent",
+          dsh: "/home/mock/.dsh",
+          zcode: "/home/mock/.zcode",
         }}
         isSaving={false}
         onAutoSave={onAutoSave}

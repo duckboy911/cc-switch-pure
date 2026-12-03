@@ -12,6 +12,13 @@ import { useTranslation } from "react-i18next";
 import { toast } from "@/lib/toast";
 import { Button } from "@/components/ui/button";
 import { Form, FormField, FormItem, FormMessage } from "@/components/ui/form";
+import { ImeSafeInput } from "@/components/ui/ime-safe-input";
+import { Label } from "@/components/ui/label";
+import JsonEditor from "@/components/JsonEditor";
+import { appHas } from "@/config/appSpecs";
+import { useDarkMode } from "@/hooks/useDarkMode";
+import { useZcodeLiveProviderIds } from "@/hooks/useZcode";
+import { useProvidersQuery } from "@/lib/query/queries";
 import { providerSchema, type ProviderFormData } from "@/lib/schemas/provider";
 import {
   buildLocalProxyRequestOverrides,
@@ -42,6 +49,10 @@ import {
   codexProviderPresets,
   type CodexProviderPreset,
 } from "@/config/codexProviderPresets";
+import {
+  zcodeProviderPresets,
+  type ZCodeProviderPreset,
+} from "@/config/zcodeProviderPresets";
 import {
   applyTemplateValues,
   getApiKeyFromConfig,
@@ -75,6 +86,9 @@ import {
 import { setClaudeOneMMarker } from "./hooks/useModelState";
 import { useAppMode } from "@/lib/query/proxy";
 import { CodexFormFields } from "./CodexFormFields";
+import { ZCodeFormFields } from "./ZCodeFormFields";
+import { PiProviderForm } from "./PiProviderForm";
+import { DshProviderForm } from "./DshProviderForm";
 import type { AppMode } from "@/types/proxy";
 import {
   useProviderCategory,
@@ -88,6 +102,8 @@ import {
   useTemplateValues,
   useSpeedTestEndpoints,
   useCodexTomlValidation,
+  useZcodeFormState,
+  ZCODE_DEFAULT_CONFIG,
 } from "./hooks";
 import { ConfirmDialog } from "@/components/ConfirmDialog";
 import { resolveCodexOfficialIdentity } from "@/utils/providerCapabilities";
@@ -98,7 +114,7 @@ const CODEX_DEFAULT_CONFIG = JSON.stringify({ auth: {}, config: "" }, null, 2);
 
 type PresetEntry = {
   id: string;
-  preset: ProviderPreset | CodexProviderPreset;
+  preset: ProviderPreset | CodexProviderPreset | ZCodeProviderPreset;
 };
 
 export const normalizeCodexCatalogModelsForSave = (
@@ -217,6 +233,8 @@ export interface ProviderFormProps {
   onSubmit: (values: ProviderFormValues) => Promise<void> | void;
   onCancel: () => void;
   onSubmittingChange?: (isSubmitting: boolean) => void;
+  onSubmitReadyChange?: (ready: boolean) => void;
+  onAccountLoginChange?: (isAccountLogin: boolean) => void;
   initialData?: {
     name?: string;
     websiteUrl?: string;
@@ -253,7 +271,17 @@ function CodexConfigEditorWithName({
   return <CodexConfigEditor {...props} providerName={providerName} />;
 }
 
-export function ProviderForm({
+export function ProviderForm(props: ProviderFormProps) {
+  if (appHas(props.appId, "piFamily")) {
+    return <PiProviderForm {...props} />;
+  }
+  if (props.appId === "dsh") {
+    return <DshProviderForm {...props} />;
+  }
+  return <StandardProviderForm {...props} />;
+}
+
+function StandardProviderForm({
   appId,
   providerId,
   submitLabel,
@@ -270,6 +298,7 @@ export function ProviderForm({
   onStackLayoutChange,
 }: ProviderFormProps) {
   const { t } = useTranslation();
+  const isDarkMode = useDarkMode();
   const isEditMode = Boolean(initialData);
   const initialCodexOfficialIdentity =
     appId === "codex" && initialData
@@ -398,7 +427,9 @@ export function ProviderForm({
               null,
               2,
             )
-          : CODEX_DEFAULT_CONFIG,
+          : appId === "zcode"
+            ? ZCODE_DEFAULT_CONFIG
+            : CODEX_DEFAULT_CONFIG,
       icon: initialData?.icon ?? "",
       iconColor: initialData?.iconColor ?? "",
     }),
@@ -563,7 +594,10 @@ export function ProviderForm({
     }
   };
 
-  const { data: appModeView } = useAppMode(appId, true);
+  const { data: appModeView } = useAppMode(
+    appId,
+    appHas(appId, "routeMode"),
+  );
   const directModeFormatNotice: DirectModeFormatNotice | undefined =
     appModeView?.mode === "direct"
       ? providerId && providerId === appModeView.directProviderId
@@ -720,6 +754,48 @@ export function ProviderForm({
     [t],
   );
 
+  const zcodeForm = useZcodeFormState({
+    initialData,
+    appId,
+    providerId,
+    onSettingsConfigChange: handleSettingsConfigChange,
+  });
+
+  const {
+    data: zcodeLiveProviderIds = [],
+    isLoading: isZcodeLiveProviderIdsLoading,
+  } = useZcodeLiveProviderIds(appId === "zcode");
+
+  const zcodeSettingsValue = form.watch("settingsConfig");
+  useEffect(() => {
+    if (appId === "zcode" && zcodeSettingsValue) {
+      zcodeForm.hydrateFromJson(zcodeSettingsValue);
+    }
+  }, [appId, zcodeSettingsValue, zcodeForm]);
+
+  const { data: zcodeProvidersData } = useProvidersQuery("zcode", {
+    enabled: appId === "zcode",
+  });
+  const existingZcodeKeys = useMemo(() => {
+    if (appId !== "zcode" || !zcodeProvidersData?.providers) return [];
+    return Object.keys(zcodeProvidersData.providers).filter(
+      (key) => key !== providerId,
+    );
+  }, [appId, zcodeProvidersData?.providers, providerId]);
+
+  const additiveExistingProviderKeys = useMemo(() => {
+    if (appId !== "zcode") return [];
+    return Array.from(
+      new Set(
+        [...existingZcodeKeys, ...zcodeLiveProviderIds].filter(
+          (key) => key !== providerId,
+        ),
+      ),
+    );
+  }, [appId, existingZcodeKeys, zcodeLiveProviderIds, providerId]);
+
+  const isZcodeProviderKeyLocked = appId === "zcode" && isEditMode;
+
   const presetEntries = useMemo(() => {
     if (appId === "codex") {
       return codexProviderPresets
@@ -728,6 +804,12 @@ export function ProviderForm({
           preset,
         }))
         .filter((entry) => !(entry.preset as CodexProviderPreset).hidden);
+    }
+    if (appId === "zcode") {
+      return zcodeProviderPresets.map<PresetEntry>((preset, index) => ({
+        id: `zcode-${index}`,
+        preset,
+      }));
     }
     return providerPresets
       .map<PresetEntry>((preset, index) => ({
@@ -785,6 +867,35 @@ export function ProviderForm({
     }
 
     const issues: string[] = [];
+
+    if (appId === "zcode") {
+      const zcodeKeyPattern = /^[a-zA-Z0-9:_-]+$/;
+      if (!zcodeForm.zcodeProviderKey.trim()) {
+        toast.error(t("zcode.providerKeyRequired"));
+        return;
+      }
+      if (!zcodeKeyPattern.test(zcodeForm.zcodeProviderKey.trim())) {
+        toast.error(t("zcode.providerKeyInvalid"));
+        return;
+      }
+      if (!isZcodeProviderKeyLocked && isZcodeLiveProviderIdsLoading) {
+        toast.error(t("zcode.providerKeyStatusLoading"));
+        return;
+      }
+      if (
+        !isZcodeProviderKeyLocked &&
+        additiveExistingProviderKeys.includes(zcodeForm.zcodeProviderKey)
+      ) {
+        toast.error(t("zcode.providerKeyDuplicate"));
+        return;
+      }
+      if (zcodeForm.zcodeApiKeyRequired && !zcodeForm.zcodeApiKey.trim()) {
+        issues.push(t("zcode.apiKeyRequired"));
+      }
+      if (!zcodeForm.zcodeBaseUrl.trim()) {
+        issues.push(t("zcode.baseUrlRequired"));
+      }
+    }
 
     if (appId === "claude" && templateValueEntries.length > 0) {
       const validation = validateTemplateValues();
@@ -948,6 +1059,10 @@ export function ProviderForm({
       payload.presetCategory = "official";
     }
 
+    if (appId === "zcode") {
+      payload.providerKey = zcodeForm.zcodeProviderKey;
+    }
+
     if (activePreset) {
       payload.presetId = activePreset.id;
       if (activePreset.category) {
@@ -1087,12 +1202,25 @@ export function ProviderForm({
     formBaseUrl: codexBaseUrl,
   });
 
+  const {
+    shouldShowApiKeyLink: shouldShowZcodeApiKeyLink,
+    websiteUrl: zcodeWebsiteUrl,
+  } = useApiKeyLink({
+    appId: "zcode",
+    category,
+    selectedPresetId,
+    presetEntries,
+    formWebsiteUrl: form.watch("websiteUrl") || "",
+    formBaseUrl: zcodeForm.zcodeBaseUrl,
+  });
+
   const speedTestEndpoints = useSpeedTestEndpoints({
     appId,
     selectedPresetId,
     presetEntries,
     baseUrl,
     codexBaseUrl,
+    zcodeBaseUrl: zcodeForm.zcodeBaseUrl,
     initialData,
   });
 
@@ -1113,6 +1241,8 @@ export function ProviderForm({
             "openai_responses",
         );
         projectCodexDraft(template.auth, template.config);
+      } else if (appId === "zcode") {
+        zcodeForm.resetZcodeState();
       }
       return;
     }
@@ -1149,6 +1279,22 @@ export function ProviderForm({
         iconColor: preset.iconColor ?? "",
       });
       projectCodexDraft(auth, config, preset.category);
+      return;
+    }
+
+    if (appId === "zcode") {
+      const preset = entry.preset as ZCodeProviderPreset;
+      const config = preset.settingsConfig;
+
+      zcodeForm.resetZcodeState(config);
+
+      form.reset({
+        name: preset.name,
+        websiteUrl: preset.websiteUrl ?? "",
+        settingsConfig: JSON.stringify(config, null, 2),
+        icon: preset.icon ?? "",
+        iconColor: preset.iconColor ?? "",
+      });
       return;
     }
 
@@ -1213,7 +1359,70 @@ export function ProviderForm({
             />
           )}
 
-          <BasicFormFields form={form} />
+          <BasicFormFields
+            form={form}
+            beforeNameSlot={
+              appId === "zcode" ? (
+                <div className="space-y-2">
+                  <Label htmlFor="zcode-key">
+                    {t("zcode.providerKey", {
+                      defaultValue: "Provider Key",
+                    })}
+                    <span className="ml-1 text-destructive">*</span>
+                  </Label>
+                  <ImeSafeInput
+                    id="zcode-key"
+                    value={zcodeForm.zcodeProviderKey}
+                    onValueChange={zcodeForm.setZcodeProviderKey}
+                    normalize={(v) => v.replace(/[^a-zA-Z0-9:_-]/g, "")}
+                    placeholder={t("zcode.providerKeyPlaceholder", {
+                      defaultValue: "my-provider",
+                    })}
+                    disabled={
+                      isZcodeProviderKeyLocked || isZcodeLiveProviderIdsLoading
+                    }
+                    className={
+                      (additiveExistingProviderKeys.includes(
+                        zcodeForm.zcodeProviderKey,
+                      ) &&
+                        !isZcodeProviderKeyLocked) ||
+                      (zcodeForm.zcodeProviderKey.trim() !== "" &&
+                        !/^[a-zA-Z0-9:_-]+$/.test(zcodeForm.zcodeProviderKey))
+                        ? "border-destructive"
+                        : ""
+                    }
+                  />
+                  {additiveExistingProviderKeys.includes(
+                    zcodeForm.zcodeProviderKey,
+                  ) &&
+                    !isZcodeProviderKeyLocked && (
+                      <p className="text-xs text-destructive">
+                        {t("zcode.providerKeyDuplicate")}
+                      </p>
+                    )}
+                  {zcodeForm.zcodeProviderKey.trim() !== "" &&
+                    !/^[a-zA-Z0-9:_-]+$/.test(zcodeForm.zcodeProviderKey) && (
+                      <p className="text-xs text-destructive">
+                        {t("zcode.providerKeyInvalid")}
+                      </p>
+                    )}
+                  {!(
+                    additiveExistingProviderKeys.includes(
+                      zcodeForm.zcodeProviderKey,
+                    ) && !isZcodeProviderKeyLocked
+                  ) &&
+                    (zcodeForm.zcodeProviderKey.trim() === "" ||
+                      /^[a-zA-Z0-9:_-]+$/.test(zcodeForm.zcodeProviderKey)) && (
+                      <p className="text-xs text-fg-2">
+                        {isZcodeProviderKeyLocked
+                          ? t("zcode.providerKeyLockedHint")
+                          : t("zcode.providerKeyHint")}
+                      </p>
+                    )}
+                </div>
+              ) : undefined
+            }
+          />
 
           {appId === "claude" && (
             <ClaudeFormFields
@@ -1336,6 +1545,33 @@ export function ProviderForm({
             />
           )}
 
+          {appId === "zcode" && (
+            <ZCodeFormFields
+              kind={zcodeForm.zcodeKind}
+              onKindChange={zcodeForm.handleZcodeKindChange}
+              name={zcodeForm.zcodeName}
+              onNameChange={zcodeForm.handleZcodeNameChange}
+              apiKey={zcodeForm.zcodeApiKey}
+              onApiKeyChange={zcodeForm.handleZcodeApiKeyChange}
+              category={category}
+              shouldShowApiKeyLink={shouldShowZcodeApiKeyLink}
+              websiteUrl={zcodeWebsiteUrl}
+              baseUrl={zcodeForm.zcodeBaseUrl}
+              onBaseUrlChange={zcodeForm.handleZcodeBaseUrlChange}
+              providerId={providerId}
+              speedTestEndpoints={speedTestEndpoints}
+              isEndpointModalOpen={isEndpointModalOpen}
+              onEndpointModalToggle={setIsEndpointModalOpen}
+              onCustomEndpointsChange={
+                isEditMode ? undefined : setDraftCustomEndpoints
+              }
+              autoSelect={endpointAutoSelect}
+              onAutoSelectChange={setEndpointAutoSelect}
+              models={zcodeForm.zcodeModels}
+              onModelsChange={zcodeForm.handleZcodeModelsChange}
+            />
+          )}
+
           {useStackLayout ? (
             settingsConfigErrorField
           ) : appId === "codex" ? (
@@ -1352,6 +1588,34 @@ export function ProviderForm({
                 configError={codexConfigError}
                 inactiveFields={inactiveFields}
               />
+              {settingsConfigErrorField}
+            </>
+          ) : appId === "zcode" ? (
+            <>
+              <div className="space-y-2">
+                <Label htmlFor="settingsConfig">
+                  {t("provider.configJson")}
+                </Label>
+                <JsonEditor
+                  value={form.getValues("settingsConfig")}
+                  onChange={handleSettingsConfigChange}
+                  placeholder={`{
+  "name": "my-provider",
+  "kind": "anthropic",
+  "enabled": true,
+  "source": "custom",
+  "options": {
+    "baseURL": "https://api.example.com/anthropic",
+    "apiKey": "your-api-key-here"
+  },
+  "models": {}
+}`}
+                  darkMode={isDarkMode}
+                  rows={14}
+                  showValidation={true}
+                  language="json"
+                />
+              </div>
               {settingsConfigErrorField}
             </>
           ) : (
@@ -1436,4 +1700,5 @@ export type ProviderFormValues = ProviderFormData & {
   presetId?: string;
   presetCategory?: ProviderCategory;
   meta?: ProviderMeta;
+  providerKey?: string;
 };

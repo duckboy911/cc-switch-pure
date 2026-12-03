@@ -102,12 +102,40 @@ export const providersApi = {
     return await invoke("get_unreadable_providers", { app: appId });
   },
 
+  async addToLiveConfig(id: string, appId: AppId): Promise<boolean> {
+    return await invoke("add_provider_to_live_config", { id, app: appId });
+  },
+
+  /**
+   * Remove provider from live config only (for additive mode apps like Pi / DSH / ZCode).
+   * Does NOT delete from database - provider remains in the list.
+   */
+  async removeFromLiveConfig(id: string, appId: AppId): Promise<boolean> {
+    return await invoke("remove_provider_from_live_config", { id, app: appId });
+  },
+
   async switch(id: string, appId: AppId): Promise<SwitchResult> {
     return await invoke("switch_provider", { id, app: appId });
   },
 
   async importDefault(appId: AppId): Promise<boolean> {
     return await invoke("import_default_config", { app: appId });
+  },
+
+  async importZCodeFromLive(): Promise<number> {
+    return await invoke("import_zcode_providers_from_live");
+  },
+
+  async importZcodeFromLive(): Promise<number> {
+    return await invoke("import_zcode_providers_from_live");
+  },
+
+  async getZCodeLiveProviderIds(): Promise<string[]> {
+    return await invoke("get_zcode_live_provider_ids");
+  },
+
+  async getZcodeLiveProviderIds(): Promise<string[]> {
+    return await invoke("get_zcode_live_provider_ids");
   },
 
   async updateSortOrder(

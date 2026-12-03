@@ -15,25 +15,46 @@ import {
 } from "react";
 import { createPortal } from "react-dom";
 import { AnimatePresence, motion } from "framer-motion";
-import { Search, X } from "lucide-react";
+import { Download, Search, X } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { toast } from "@/lib/toast";
 import type { Provider } from "@/types";
 import type { AppId } from "@/lib/api";
 import { providersApi } from "@/lib/api/providers";
-import { extractErrorMessage } from "@/utils/errorUtils";
+import {
+  extractErrorMessage,
+  translatePiProviderMutationError,
+} from "@/utils/errorUtils";
 import { useDragSort } from "@/hooks/useDragSort";
 import { ProviderCard } from "@/components/providers/ProviderCard";
 import { ProviderEmptyState } from "@/components/providers/ProviderEmptyState";
+import {
+  DshAccountBanner,
+  DshAccountCard,
+  accountName as dshAccountName,
+  useDshAccountStatus,
+} from "@/components/providers/DshAccount";
 import { UnreadableEntriesNotice } from "@/components/common/UnreadableEntriesNotice";
+import { Notice } from "@/components/ui/notice";
 import { Input } from "@/components/ui/input";
 import { Button } from "@/components/ui/button";
 import { HelpTip } from "@/components/ui/help-tip";
 import { cn } from "@/lib/utils";
 import { isTextEditableTarget } from "@/utils/domUtils";
 import { extractProviderBaseUrl } from "@/utils/codexConfigUtils";
+import { appHas } from "@/config/appSpecs";
+import { APP_DISPLAY_NAME } from "@/components/shell/AppGlyph";
 import {
+  invalidatePiProviderCaches,
+  usePiCurrentState,
+} from "@/lib/query/pi";
+import {
+  invalidateZcodeProviderCaches,
+  useZcodeLiveProviderIds,
+} from "@/hooks/useZcode";
+import {
+  buildAdditiveSections,
   buildSwitchSections,
   type CardPresentation,
   type ProviderSection,
@@ -54,6 +75,8 @@ interface ProviderListProps {
   onSwitch: (provider: Provider) => void;
   onEdit: (provider: Provider) => void;
   onDelete: (provider: Provider) => void;
+  /** 累加式应用（Pi / DeepSeek Harness / ZCode）从 live 配置移除（不删库记录） */
+  onRemoveFromConfig?: (provider: Provider) => void;
   onDuplicate: (provider: Provider) => void;
   onOpenWebsite: (url: string) => void;
   onCreate?: () => void;
@@ -74,6 +97,7 @@ export function ProviderList({
   onSwitch,
   onEdit,
   onDelete,
+  onRemoveFromConfig,
   onDuplicate,
   onOpenWebsite,
   onCreate,
@@ -90,12 +114,108 @@ export function ProviderList({
   );
 
   const queryClient = useQueryClient();
+
+  const {
+    data: zcodeLiveIds,
+    isPending: isZcodeLiveIdsPending,
+    error: zcodeLiveIdsError,
+  } = useZcodeLiveProviderIds(appId === "zcode");
+
+  const {
+    data: piCurrentState,
+    isSuccess: isPiCurrentStateSuccess,
+    isPending: isPiCurrentStatePending,
+    isError: isPiCurrentStateError,
+    error: piCurrentStateError,
+  } = usePiCurrentState(appHas(appId, "piFamily"), "pi");
+
+  const isPiStateReady = !appHas(appId, "piFamily") || isPiCurrentStateSuccess;
+
+  const isLiveMembershipPending =
+    (appId === "zcode" && isZcodeLiveIdsPending) ||
+    (appHas(appId, "piFamily") && isPiCurrentStatePending);
+
+  const isInConfig = useCallback(
+    (provider: Provider): boolean => {
+      switch (appId) {
+        case "dsh":
+          return provider.meta?.liveConfigManaged === true;
+        case "zcode":
+          return zcodeLiveIds?.includes(provider.id) ?? false;
+        case "pi":
+          return isPiStateReady
+            ? (piCurrentState?.enabledProviderIds.includes(provider.id) ??
+                false)
+            : false;
+        default:
+          return true;
+      }
+    },
+    [appId, zcodeLiveIds, isPiStateReady, piCurrentState],
+  );
+
+  const removeFromLiveMutation = useMutation({
+    mutationFn: async (provider: Provider) => {
+      await providersApi.removeFromLiveConfig(provider.id, appId);
+    },
+    onSuccess: async () => {
+      await queryClient.invalidateQueries({ queryKey: ["providers", appId] });
+      if (appId === "zcode") {
+        await invalidateZcodeProviderCaches(queryClient);
+      }
+      toast.success(
+        t("notifications.removeFromConfigSuccess", {
+          defaultValue: "已从配置移除",
+        }),
+        { closeButton: true },
+      );
+    },
+    onError: (error: unknown) => {
+      const rawDetail = extractErrorMessage(error);
+      const detail =
+        (appHas(appId, "piFamily")
+          ? translatePiProviderMutationError(rawDetail, t)
+          : "") ||
+        rawDetail ||
+        t("common.unknown");
+      toast.error(
+        t("notifications.removeFromConfigFailed", {
+          defaultValue: "从配置移除失败: {{error}}",
+          error: detail,
+        }),
+      );
+    },
+    onSettled: async () => {
+      if (appHas(appId, "piFamily")) {
+        await invalidatePiProviderCaches(queryClient, appId);
+      }
+    },
+  });
+
+  const handleRemoveFromConfig = useCallback(
+    (provider: Provider) => {
+      if (onRemoveFromConfig) {
+        onRemoveFromConfig(provider);
+      } else {
+        removeFromLiveMutation.mutate(provider);
+      }
+    },
+    [onRemoveFromConfig, removeFromLiveMutation],
+  );
+
   const importMutation = useMutation({
-    mutationFn: async (): Promise<boolean> =>
-      providersApi.importDefault(appId),
+    mutationFn: async (): Promise<boolean> => {
+      if (appId === "zcode") {
+        return (await providersApi.importZCodeFromLive()) > 0;
+      }
+      return providersApi.importDefault(appId);
+    },
     onSuccess: (imported) => {
       if (imported) {
         queryClient.invalidateQueries({ queryKey: ["providers", appId] });
+        if (appId === "zcode") {
+          void invalidateZcodeProviderCaches(queryClient);
+        }
         toast.success(t("provider.importCurrentDescription"));
       } else {
         toast.info(t("provider.noProviders"));
@@ -171,6 +291,21 @@ export function ProviderList({
 
   const searchKeyword = isSearchOpen ? searchTerm.trim().toLowerCase() : "";
 
+  const dshAccountQuery = useDshAccountStatus(appId === "dsh");
+  const dshAccount = dshAccountQuery.data;
+  const dshAccountCard =
+    appId === "dsh" && dshAccount?.signedIn ? dshAccount : null;
+  const showDshAccountCard = Boolean(
+    dshAccountCard &&
+      (!searchKeyword ||
+        ["deepseek", dshAccountName(dshAccountCard, "")]
+          .join("\n")
+          .toLowerCase()
+          .includes(searchKeyword)),
+  );
+  const showDshSignInBanner =
+    appId === "dsh" && !dshAccountCard && !dshAccountQuery.isPending;
+
   const filteredProviders = useMemo(() => {
     const keyword = searchKeyword;
     if (!keyword) return sortedProviders;
@@ -189,6 +324,20 @@ export function ProviderList({
         providers: filteredProviders,
         routeProvider: sortedProviders.find((p) => p.id === switchMode.routeId),
         queue: switchMode.queue.filter((id) => known.has(id)),
+      });
+    }
+    if (appHas(appId, "additive")) {
+      return buildAdditiveSections({
+        app: appId,
+        t,
+        providers: filteredProviders,
+        isInConfig,
+        piStateUnavailable: appHas(appId, "piFamily") && !isPiStateReady,
+        extraAdded: showDshAccountCard ? 1 : 0,
+        actions: {
+          add: onSwitch,
+          remove: handleRemoveFromConfig,
+        },
       });
     }
     const none = () => undefined;
@@ -226,7 +375,49 @@ export function ProviderList({
     filteredProviders,
     currentProviderId,
     onSwitch,
+    isInConfig,
+    isPiStateReady,
+    showDshAccountCard,
+    handleRemoveFromConfig,
   ]);
+
+  const piStateRawError =
+    appHas(appId, "piFamily") && isPiCurrentStateError
+      ? extractErrorMessage(piCurrentStateError)
+      : "";
+  const piStateError =
+    translatePiProviderMutationError(piStateRawError, t) || piStateRawError;
+  const piStateErrorNotice =
+    appHas(appId, "piFamily") && isPiCurrentStateError ? (
+      <Notice
+        tone="warning"
+        title={t(`${appId}.current.readFailed`, {
+          defaultValue: "无法读取 Pi 当前配置",
+        })}
+      >
+        {t(`${appId}.current.stateUnavailableHint`)}
+        {piStateError ? ` ${piStateError}` : ""}
+      </Notice>
+    ) : null;
+
+  const liveIdsError = appId === "zcode" ? zcodeLiveIdsError : null;
+  const liveIdsErrorMessage = liveIdsError
+    ? extractErrorMessage(liveIdsError)
+    : "";
+  const liveConfigErrorNotice = liveIdsError ? (
+    <Notice
+      tone="warning"
+      title={t("provider.liveConfigReadFailed", {
+        app: t(`apps.${appId}`, { defaultValue: APP_DISPLAY_NAME[appId] }),
+        defaultValue: "无法读取 {{app}} 配置文件",
+      })}
+    >
+      {t("provider.liveConfigReadFailedHint", {
+        defaultValue: "修好配置文件之前，添加、移除供应商都会失败。",
+      })}
+      {liveIdsErrorMessage ? ` ${liveIdsErrorMessage}` : ""}
+    </Notice>
+  ) : null;
 
   const unreadableNotice = (
     <UnreadableEntriesNotice
@@ -237,7 +428,7 @@ export function ProviderList({
     />
   );
 
-  if (isLoading) {
+  if (isLoading || (isLiveMembershipPending && sortedProviders.length > 0)) {
     return (
       <div className="space-y-2">
         {[0, 1, 2].map((index) => (
@@ -250,14 +441,21 @@ export function ProviderList({
     );
   }
 
-  if (sortedProviders.length === 0) {
+  if (sortedProviders.length === 0 && !dshAccountCard) {
     return (
       <div className="space-y-4">
+        {piStateErrorNotice}
+        {liveConfigErrorNotice}
+        {showDshSignInBanner && <DshAccountBanner />}
         {unreadableNotice}
         <ProviderEmptyState
           appId={appId}
-          onCreate={onCreate}
-          onImport={() => importMutation.mutate()}
+          onCreate={appHas(appId, "piFamily") ? undefined : onCreate}
+          onImport={
+            appHas(appId, "piFamily") || appId === "dsh"
+              ? undefined
+              : () => importMutation.mutate()
+          }
         />
       </div>
     );
@@ -349,12 +547,17 @@ export function ProviderList({
   const liftLeadTitle =
     !hostedSearch &&
     Boolean(leadSection?.title) &&
-    filteredProviders.length > 0;
+    (filteredProviders.length > 0 || showDshAccountCard);
+  const showZcodeImportButton = appId === "zcode";
   const showListHeader =
-    !hostedSearch && (Boolean(leadSection?.title) || isSearchOpen);
+    !hostedSearch &&
+    (Boolean(leadSection?.title) || isSearchOpen || showZcodeImportButton);
 
   return (
     <div className="space-y-4">
+      {piStateErrorNotice}
+      {liveConfigErrorNotice}
+      {showDshSignInBanner && <DshAccountBanner />}
       {unreadableNotice}
       {searchSlot && createPortal(searchField, searchSlot)}
       {showListHeader && (
@@ -367,11 +570,24 @@ export function ProviderList({
           <div className="min-w-0 flex-1">
             {liftLeadTitle && renderSectionTitle(leadSection)}
           </div>
+          {showZcodeImportButton && (
+            <Button
+              type="button"
+              variant="outline"
+              size="compact"
+              disabled={importMutation.isPending}
+              onClick={() => importMutation.mutate()}
+              className="gap-1.5"
+            >
+              <Download className="h-3.5 w-3.5" />
+              {t("provider.importCurrent")}
+            </Button>
+          )}
           {searchField}
         </div>
       )}
 
-      {filteredProviders.length === 0 ? (
+      {filteredProviders.length === 0 && !showDshAccountCard ? (
         <div className="rounded-panel border border-dashed border-border px-6 py-8 text-center text-body text-fg-2">
           {t("provider.noSearchResults", {
             defaultValue: "No providers match your search.",
@@ -389,7 +605,18 @@ export function ProviderList({
               {section.title && !(index === 0 && liftLeadTitle) && (
                 <div className="pt-1">{renderSectionTitle(section)}</div>
               )}
-              {section.items.length === 0 && section.emptyText ? (
+              {section.key === "added" &&
+                showDshAccountCard &&
+                dshAccountCard && (
+                  <DshAccountCard
+                    status={dshAccountCard}
+                    isFetching={dshAccountQuery.isFetching}
+                    onRefresh={() => void dshAccountQuery.refetch()}
+                  />
+                )}
+              {section.items.length === 0 &&
+              section.emptyText &&
+              !(section.key === "added" && showDshAccountCard) ? (
                 <div className="rounded-panel border border-dashed border-border px-4 py-3 text-caption text-fg-3">
                   {section.emptyText}
                 </div>
@@ -419,6 +646,8 @@ interface SortableProviderCardProps {
   presentation: CardPresentation;
   onEdit: (provider: Provider) => void;
   onDelete: (provider: Provider) => void;
+  /** 累加式应用（Pi / DeepSeek Harness / ZCode）从 live 配置移除（不删库记录） */
+  onRemoveFromConfig?: (provider: Provider) => void;
   onDuplicate: (provider: Provider) => void;
   onOpenWebsite: (url: string) => void;
 }

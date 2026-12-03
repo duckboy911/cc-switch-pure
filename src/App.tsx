@@ -18,12 +18,19 @@ import type { Provider } from "@/types";
 import { providersQueryOptions, useProvidersQuery } from "@/lib/query/queries";
 import { useSettingsQuery } from "@/lib/query/settings";
 import { providersApi } from "@/lib/api/providers";
+import { piApi } from "@/lib/api/pi";
 import { settingsApi } from "@/lib/api/settings";
 import type { AppId, ProviderSwitchEvent } from "@/lib/api";
 import type { ProviderEditorSave } from "@/lib/api/providers";
 import { useProviderActions } from "@/hooks/useProviderActions";
 import { useProxyStatus } from "@/hooks/useProxyStatus";
 import { useTauriEvent } from "@/hooks/useTauriEvent";
+import { useUsageEventBridge } from "@/hooks/useUsageEventBridge";
+import { syncModelsDevPricingOnStartup } from "@/lib/modelsDevAutoSync";
+import { piKeys } from "@/lib/query/pi";
+import { zcodeKeys } from "@/hooks/useZcode";
+import type { AppTypeFilter } from "@/types/usage";
+import { ProviderList } from "@/components/providers/ProviderList";
 import { extractErrorMessage } from "@/utils/errorUtils";
 import { isTextEditableTarget } from "@/utils/domUtils";
 import { setZoom, stepZoom } from "@/lib/interfacePrefs";
@@ -54,7 +61,7 @@ import { HoverTip } from "@/components/ui/hover-tip";
 import { EditProviderHost } from "@/components/providers/EditProviderHost";
 import { preloadOnIdle } from "@/lib/preloadOnIdle";
 import { useCreateEditProviderStore } from "@/components/providers/editProviderStore";
-import { APP_IDS } from "@/config/appSpecs";
+import { APP_IDS, appHas } from "@/config/appSpecs";
 
 const loadAddProviderDialog = () =>
   import("@/components/providers/AddProviderDialog");
@@ -66,6 +73,11 @@ const AddProviderDialog = lazy(() =>
 const SettingsPage = lazy(() =>
   import("@/components/settings/SettingsPage").then((m) => ({
     default: m.SettingsPage,
+  })),
+);
+const UsagePage = lazy(() =>
+  import("@/components/usage/UsagePage").then((m) => ({
+    default: m.UsagePage,
   })),
 );
 
@@ -95,6 +107,7 @@ function App() {
 
   const [activeApp, setActiveApp] = useState<AppId>(getInitialApp);
   const [currentView, setCurrentView] = useState<View>(readStoredView);
+  const [usageAppFilter, setUsageAppFilter] = useState<AppTypeFilter>("all");
   const [settingsSection, setSettingsSection] =
     useState<SettingsSection>("general");
   const [appConfigScrollTarget, setAppConfigScrollTarget] = useState<AppId>();
@@ -157,7 +170,16 @@ function App() {
 
   const editProviderStore = useCreateEditProviderStore();
   useEffect(() => preloadOnIdle(loadAddProviderDialog), []);
+  useEffect(() => {
+    return preloadOnIdle(() => {
+      void syncModelsDevPricingOnStartup().catch((error) => {
+        console.warn("[models.dev] Startup pricing sync failed", error);
+      });
+    });
+  }, []);
+  useUsageEventBridge();
   const [deleteTarget, setDeleteTarget] = useState<Provider | null>(null);
+  const [removeTarget, setRemoveTarget] = useState<Provider | null>(null);
 
   const mainScrollRef = useRef<HTMLElement>(null);
   const providerScrollContainerRef = useRef<HTMLDivElement>(null);
@@ -176,21 +198,34 @@ function App() {
   }, [activeApp, currentView]);
 
   const { isRunning: isProxyRunning, takeoverStatus } = useProxyStatus();
+  const modeAppId = appHas(activeApp, "routeMode") ? activeApp : null;
   const currentModeView =
-    providerModeView?.app === activeApp ? providerModeView.view : undefined;
+    modeAppId !== null && providerModeView?.app === activeApp
+      ? providerModeView.view
+      : undefined;
   const openAddProvider = (modeView: AppMode | undefined) => {
     setFormModeView(modeView);
     setIsAddOpen(true);
   };
-  const isCurrentAppTakeoverActive = takeoverStatus?.[activeApp] || false;
+  const isCurrentAppTakeoverActive = modeAppId
+    ? takeoverStatus?.[modeAppId] || false
+    : false;
 
   const { data, isLoading, refetch } = useProvidersQuery(activeApp, {
-    isProxyRunning,
+    isProxyRunning: modeAppId !== null && isProxyRunning,
   });
   const providers = useMemo(() => data?.providers ?? {}, [data]);
   const currentProviderId = data?.currentProviderId ?? "";
-  const { addProvider, updateProvider, switchProvider, deleteProvider } =
-    useProviderActions(activeApp, isProxyRunning && isCurrentAppTakeoverActive);
+  const {
+    addProvider,
+    updateProvider,
+    switchProvider,
+    deleteProvider,
+    removeFromLiveConfig,
+  } = useProviderActions(
+    activeApp,
+    isProxyRunning && isCurrentAppTakeoverActive,
+  );
 
   useEffect(() => {
     let unsubscribe: (() => void) | undefined;
@@ -456,6 +491,13 @@ function App() {
     setCurrentView("providers");
   };
 
+  const openUsage = (appFilter: AppTypeFilter = "all") => {
+    if (confirmLeave(() => openUsage(appFilter))) return;
+    closeProviderPanels();
+    setUsageAppFilter(appFilter);
+    setCurrentView("usage");
+  };
+
   const openSettingsRef = useRef(openSettings);
   openSettingsRef.current = openSettings;
 
@@ -536,11 +578,23 @@ function App() {
     setDeleteTarget(null);
   };
 
+  const handleConfirmRemoveFromConfig = async () => {
+    if (!removeTarget) return;
+    try {
+      await removeFromLiveConfig(removeTarget);
+    } catch {
+      // handled by mutation
+    }
+    setRemoveTarget(null);
+  };
+
   const handleDuplicateProvider = async (provider: Provider) => {
     const newSortIndex =
       provider.sortIndex !== undefined ? provider.sortIndex + 1 : undefined;
 
-    const duplicatedProvider: Omit<Provider, "id" | "createdAt"> = {
+    const duplicatedProvider: Omit<Provider, "id" | "createdAt"> & {
+      providerKey?: string;
+    } = {
       name: `${provider.name} copy`,
       settingsConfig: deepClone(provider.settingsConfig),
       websiteUrl: provider.websiteUrl,
@@ -550,6 +604,38 @@ function App() {
       icon: provider.icon,
       iconColor: provider.iconColor,
     };
+
+    let addToLive = true;
+    if (appHas(activeApp, "additive")) {
+      const taken = new Set(Object.keys(providers));
+      if (activeApp === "zcode") {
+        const liveIds = await queryClient
+          .fetchQuery({
+            queryKey: zcodeKeys.liveProviderIds,
+            queryFn: () => providersApi.getZCodeLiveProviderIds(),
+          })
+          .catch(() => [] as string[]);
+        liveIds.forEach((id) => taken.add(id));
+        addToLive = false;
+      } else if (activeApp === "pi") {
+        const state = await queryClient
+          .fetchQuery({
+            queryKey: piKeys.currentState("pi"),
+            queryFn: () => piApi.getCurrentState(),
+          })
+          .catch(() => null);
+        state?.liveProviderIds?.forEach((id) => taken.add(id));
+        addToLive = false;
+      }
+      const baseKey = `${provider.id}-copy`;
+      let candidate = baseKey;
+      let suffix = 2;
+      while (taken.has(candidate)) {
+        candidate = `${baseKey}-${suffix}`;
+        suffix += 1;
+      }
+      duplicatedProvider.providerKey = candidate;
+    }
 
     if (provider.sortIndex !== undefined) {
       const updates = Object.values(providers)
@@ -579,7 +665,7 @@ function App() {
       }
     }
 
-    await addProvider(duplicatedProvider);
+    await addProvider(duplicatedProvider, { addToLive });
   };
 
   const handleImportSuccess = async () => {
@@ -625,6 +711,15 @@ function App() {
       );
     }
 
+    if (currentView === "usage") {
+      return (
+        <UsagePage
+          initialAppType={usageAppFilter}
+          onOpenRoutingSettings={() => openSettings("routing")}
+        />
+      );
+    }
+
     return (
       <>
         <AppPageHeader
@@ -633,10 +728,12 @@ function App() {
           title={APP_DISPLAY_NAME[activeApp]}
           truncateTitle
           titleExtra={
-            <div
-              ref={setConnectionStatusSlot}
-              className="ms-2 flex min-w-0 max-w-[280px] items-center"
-            />
+            modeAppId !== null ? (
+              <div
+                ref={setConnectionStatusSlot}
+                className="ms-2 flex min-w-0 max-w-[280px] items-center"
+              />
+            ) : undefined
           }
           actions={
             <>
@@ -680,25 +777,49 @@ function App() {
             </>
           }
         />
-        <SwitchModePanel
-          key={activeApp}
-          app={activeApp}
-          statusSlot={connectionStatusSlot}
-          providers={providers}
-          currentProviderId={currentProviderId}
-          isLoading={isLoading}
-          scrollRef={providerScrollContainerRef}
-          onSwitch={switchProvider}
-          onOpenRoutingSettings={() => openSettings("routing")}
-          onViewChange={handleProviderModeViewChange}
-          startupFailure={startupFailure}
-          onDismissStartupFailure={() =>
-            setStartupFailures((list) =>
-              list.filter((failure) => failure.appType !== activeApp),
-            )
-          }
-          {...listCallbacks}
-        />
+        {modeAppId !== null ? (
+          <SwitchModePanel
+            key={modeAppId}
+            app={modeAppId}
+            statusSlot={connectionStatusSlot}
+            providers={providers}
+            currentProviderId={currentProviderId}
+            isLoading={isLoading}
+            scrollRef={providerScrollContainerRef}
+            onSwitch={switchProvider}
+            onOpenRoutingSettings={() => openSettings("routing")}
+            onViewChange={handleProviderModeViewChange}
+            startupFailure={startupFailure}
+            onDismissStartupFailure={() =>
+              setStartupFailures((list) =>
+                list.filter((failure) => failure.appType !== activeApp),
+              )
+            }
+            {...listCallbacks}
+          />
+        ) : (
+          <div
+            ref={providerScrollContainerRef}
+            id="main-content"
+            className="min-h-0 flex-1 overflow-y-auto px-6 pb-8 pt-2"
+          >
+            <div className="mx-auto max-w-[960px]">
+              <ProviderList
+                providers={providers}
+                currentProviderId={currentProviderId}
+                appId={activeApp}
+                isLoading={isLoading}
+                onSwitch={switchProvider}
+                onRemoveFromConfig={
+                  appHas(activeApp, "additive")
+                    ? (provider) => setRemoveTarget(provider)
+                    : undefined
+                }
+                {...listCallbacks}
+              />
+            </div>
+          </div>
+        )}
       </>
     );
   };
@@ -713,6 +834,7 @@ function App() {
           view={currentView}
           settingsSection={settingsSection}
           onSelectApp={selectApp}
+          onOpenUsage={() => openUsage("all")}
           onOpenSettings={(section) => openSettings(section ?? "general")}
           onSelectSettingsSection={(section) => {
             setAppConfigScrollTarget(undefined);
@@ -726,7 +848,13 @@ function App() {
           className="relative isolate flex min-w-0 flex-1 flex-col overflow-hidden bg-app"
         >
           <div
-            key={currentView === "settings" ? "settings" : "app"}
+            key={
+              currentView === "settings"
+                ? "settings"
+                : currentView === "usage"
+                  ? "usage"
+                  : "app"
+            }
             className="flex min-h-0 flex-1 flex-col"
           >
             <Suspense fallback={<PageLoading />}>{renderContent()}</Suspense>
@@ -765,6 +893,18 @@ function App() {
         variant="destructive"
         onConfirm={() => void handleConfirmDelete()}
         onCancel={() => setDeleteTarget(null)}
+      />
+
+      <ConfirmDialog
+        isOpen={Boolean(removeTarget)}
+        title={t("confirm.removeProvider")}
+        message={
+          removeTarget
+            ? t("confirm.removeProviderMessage", { name: removeTarget.name })
+            : ""
+        }
+        onConfirm={() => void handleConfirmRemoveFromConfig()}
+        onCancel={() => setRemoveTarget(null)}
       />
 
       <ConfirmDialog

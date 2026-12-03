@@ -39,7 +39,7 @@ interface EditProviderDialogProps {
 }
 
 /** 直连时保存当前供应商会写进的配置文件 */
-const LIVE_FILE: Record<AppId, string> = {
+const LIVE_FILE: Partial<Record<AppId, string>> = {
   claude: "~/.claude/settings.json",
   codex: "~/.codex/config.toml",
 };
@@ -96,6 +96,23 @@ export function EditProviderDialog({
     (submitting: boolean) => {
       if (currentFormSessionToken.current === formSessionToken) {
         setFormSubmittingState({ token: formSessionToken, submitting });
+      }
+    },
+    [formSessionToken],
+  );
+
+  const [formSubmitReadyState, setFormSubmitReadyState] = useState({
+    token: formSessionToken,
+    ready: true,
+  });
+  const isFormSubmitReady =
+    formSubmitReadyState.token === formSessionToken
+      ? formSubmitReadyState.ready
+      : true;
+  const handleSubmitReadyChange = useCallback(
+    (ready: boolean) => {
+      if (currentFormSessionToken.current === formSessionToken) {
+        setFormSubmitReadyState({ token: formSessionToken, ready });
       }
     },
     [formSessionToken],
@@ -215,9 +232,14 @@ export function EditProviderDialog({
         unknown
       >;
 
+      const nextProviderId =
+        appHas(appId, "piFamily") && values.providerKey
+          ? values.providerKey
+          : provider.id;
+
       const updatedProvider: Provider = {
         ...provider,
-        id: provider.id,
+        id: nextProviderId,
         name: values.name.trim(),
         notes: values.notes?.trim() || undefined,
         websiteUrl: values.websiteUrl?.trim() || undefined,
@@ -257,22 +279,23 @@ export function EditProviderDialog({
   const waitingForEditorView = appHas(appId, "editorView") && !hasLoadedLive;
 
   const liveFile = !isProxyTakeover ? LIVE_FILE[appId] : undefined;
-  const currentNotice = isCurrent ? (
-    <Notice
-      tone="neutral"
-      title={
-        liveFile ? (
-          <>
-            {t("provider.editCurrentNoticeFile")}{" "}
-            <code className="font-mono text-caption">{liveFile}</code>
-            {t("provider.editCurrentNoticeFileEnd")}
-          </>
-        ) : (
-          t("provider.editCurrentNotice")
-        )
-      }
-    />
-  ) : null;
+  const currentNotice =
+    !appHas(appId, "additive") && isCurrent ? (
+      <Notice
+        tone="neutral"
+        title={
+          liveFile ? (
+            <>
+              {t("provider.editCurrentNoticeFile")}{" "}
+              <code className="font-mono text-caption">{liveFile}</code>
+              {t("provider.editCurrentNoticeFileEnd")}
+            </>
+          ) : (
+            t("provider.editCurrentNotice")
+          )
+        }
+      />
+    ) : null;
 
   return (
     <FullScreenPanel
@@ -305,7 +328,7 @@ export function EditProviderDialog({
             form="provider-form"
             variant="solid"
             size="regular"
-            disabled={isFormSubmitting}
+            disabled={isFormSubmitting || !isFormSubmitReady}
           >
             {isFormSubmitting && <Loader2 className="h-4 w-4 animate-spin" />}
             {t("common.save")}
@@ -327,6 +350,7 @@ export function EditProviderDialog({
           onSubmit={handleSubmit}
           onCancel={closeDialog}
           onSubmittingChange={handleSubmittingChange}
+          onSubmitReadyChange={handleSubmitReadyChange}
           initialData={initialData}
           showButtons={false}
           isProxyTakeover={isProxyTakeover}

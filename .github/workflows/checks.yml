@@ -47,7 +47,7 @@ jobs:
 
       - name: Verify stripped heavy crates stay removed
         run: |
-          if grep -Eq '^[[:space:]]*(rmcp|rquickjs|tauri-plugin-updater|tauri-plugin-deep-link|tauri-plugin-store|auto-launch|rust_decimal)[[:space:]]*=' src-tauri/Cargo.toml; then
+          if grep -Eq '^[[:space:]]*(rmcp|rquickjs|tauri-plugin-updater|tauri-plugin-deep-link|tauri-plugin-store|auto-launch)[[:space:]]*=' src-tauri/Cargo.toml; then
             echo "ERROR: Stripped crate found in src-tauri/Cargo.toml"
             exit 1
           fi

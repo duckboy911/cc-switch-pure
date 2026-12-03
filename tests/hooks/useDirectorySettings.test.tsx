@@ -61,9 +61,7 @@ describe("useDirectorySettings", () => {
     );
 
     getAppConfigDirOverrideMock.mockResolvedValue(null);
-    getConfigDirMock.mockImplementation(async (app: string) =>
-      app === "claude" ? "/remote/claude" : "/remote/codex",
-    );
+    getConfigDirMock.mockImplementation(async (app: string) => `/remote/${app}`);
     selectConfigDirectoryMock.mockReset();
   });
 
@@ -81,6 +79,9 @@ describe("useDirectorySettings", () => {
       appConfig: "/override/app",
       claude: "/remote/claude",
       codex: "/remote/codex",
+      pi: "/remote/pi",
+      dsh: "/remote/dsh",
+      zcode: "/remote/zcode",
     });
   });
 
@@ -307,6 +308,9 @@ describe("useDirectorySettings", () => {
   it.each([
     ["claude", "claudeConfigDir", "/home/mock/.claude"],
     ["codex", "codexConfigDir", "/home/mock/.codex"],
+    ["pi", "piConfigDir", "/home/mock/.pi/agent"],
+    ["dsh", "dshConfigDir", "/home/mock/.dsh"],
+    ["zcode", "zcodeConfigDir", "/home/mock/.zcode"],
   ] as const)(
     "resets the %s directory to its default under home",
     async (app, field, expected) => {

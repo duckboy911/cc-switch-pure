@@ -3,11 +3,12 @@ import type { AppId } from "@/lib/api";
 import type { ProviderCategory } from "@/types";
 import type { ProviderPreset } from "@/config/claudeProviderPresets";
 import type { CodexProviderPreset } from "@/config/codexProviderPresets";
+import type { ZCodeProviderPreset } from "@/config/zcodeProviderPresets";
 import { extractCodexBaseUrl } from "@/utils/codexConfigUtils";
 
 type PresetEntry = {
   id: string;
-  preset: ProviderPreset | CodexProviderPreset;
+  preset: ProviderPreset | CodexProviderPreset | ZCodeProviderPreset;
 };
 
 interface UseApiKeyLinkProps {
@@ -41,6 +42,10 @@ function presetBaseUrl(appId: AppId, preset: PresetEntry["preset"]): string {
   if (appId === "codex") {
     const config = (preset as CodexProviderPreset).config;
     return typeof config === "string" ? (extractCodexBaseUrl(config) ?? "") : "";
+  }
+  if (appId === "zcode") {
+    const options = (preset as ZCodeProviderPreset).settingsConfig?.options;
+    return typeof options?.baseURL === "string" ? options.baseURL : "";
   }
   const settings = (preset as ProviderPreset).settingsConfig as
     | Record<string, unknown>
@@ -104,7 +109,9 @@ export function useApiKeyLink({
 
   return {
     shouldShowApiKeyLink:
-      appId === "claude" || appId === "codex" ? shouldShowApiKeyLink : false,
+      appId === "claude" || appId === "codex" || appId === "zcode"
+        ? shouldShowApiKeyLink
+        : false,
     websiteUrl: getWebsiteUrl,
   };
 }

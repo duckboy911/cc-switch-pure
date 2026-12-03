@@ -2,7 +2,7 @@ import type { AppId } from "@/lib/api";
 import type { Settings } from "@/types";
 
 /**
- * 能改配置目录的应用：Claude Code 与 Codex。
+ * 能改配置目录的应用，一个应用一行，顺序就是设置页里的顺序。
  */
 export const DIRECTORY_APPS = [
   {
@@ -17,6 +17,27 @@ export const DIRECTORY_APPS = [
     field: "codexConfigDir",
     defaultFolder: ".codex",
     placeholderKey: "settings.browsePlaceholderCodex",
+    syncsLive: true,
+  },
+  {
+    app: "pi",
+    field: "piConfigDir",
+    defaultFolder: ".pi/agent",
+    placeholderKey: "settings.browsePlaceholderPi",
+    syncsLive: false,
+  },
+  {
+    app: "dsh",
+    field: "dshConfigDir",
+    defaultFolder: ".dsh",
+    placeholderKey: "settings.browsePlaceholderDsh",
+    syncsLive: false,
+  },
+  {
+    app: "zcode",
+    field: "zcodeConfigDir",
+    defaultFolder: ".zcode",
+    placeholderKey: "settings.browsePlaceholderZcode",
     syncsLive: true,
   },
 ] as const satisfies readonly {

@@ -24,7 +24,7 @@ pub struct ProviderPermit {
 pub(crate) fn provider_supports_failover(app_type: &AppType, provider: &Provider) -> bool {
     match app_type {
         AppType::Codex => !crate::proxy::providers::is_codex_official_provider(provider),
-        AppType::Claude => true,
+        _ => true,
     }
 }
 

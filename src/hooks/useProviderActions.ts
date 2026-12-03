@@ -1,7 +1,8 @@
 import { useCallback } from "react";
+import { useQueryClient } from "@tanstack/react-query";
 import { toast } from "@/lib/toast";
 import { useTranslation } from "react-i18next";
-import type { AppId } from "@/lib/api";
+import { providersApi, type AppId } from "@/lib/api";
 import type { Provider } from "@/types";
 import type { ProviderEditorSave } from "@/lib/api/providers";
 import {
@@ -9,7 +10,14 @@ import {
   useUpdateProviderMutation,
   useDeleteProviderMutation,
   useSwitchProviderMutation,
+  invalidatePiProviderCaches,
 } from "@/lib/query";
+import { appHas } from "@/config/appSpecs";
+import { invalidateZcodeProviderCaches } from "@/hooks/useZcode";
+import {
+  extractErrorMessage,
+  translatePiProviderMutationError,
+} from "@/utils/errorUtils";
 import { routeSwitchNotification } from "@/utils/routeSwitchNotification";
 import { supportsOfficialProxyTakeover } from "@/utils/providerCapabilities";
 import { getRoutingReason } from "@/utils/routingReason";
@@ -23,6 +31,7 @@ export function useProviderActions(
   isProxyTakeover?: boolean,
 ) {
   const { t } = useTranslation();
+  const queryClient = useQueryClient();
 
   const addProviderMutation = useAddProviderMutation(activeApp);
   const updateProviderMutation = useUpdateProviderMutation(activeApp);
@@ -32,6 +41,7 @@ export function useProviderActions(
   const addProvider = useCallback(
     async (
       provider: Omit<Provider, "id"> & {
+        providerKey?: string;
         addToLive?: boolean;
         editorSave?: ProviderEditorSave;
       },
@@ -128,12 +138,15 @@ export function useProviderActions(
         }
 
         if (!proxyRequiredReason) {
-          const messageKey =
-            activeApp === "codex"
+          const isAdditive = appHas(activeApp, "additive");
+          const messageKey = isAdditive
+            ? "notifications.addToConfigSuccess"
+            : activeApp === "codex"
               ? "notifications.codexRestartRequired"
               : "notifications.switchSuccess";
-          const defaultMessage =
-            activeApp === "codex"
+          const defaultMessage = isAdditive
+            ? "已添加到配置"
+            : activeApp === "codex"
               ? "切换成功，请重启客户端以生效"
               : "切换成功！";
           const message = result?.route
@@ -155,10 +168,50 @@ export function useProviderActions(
     [deleteProviderMutation],
   );
 
+  const removeFromLiveConfig = useCallback(
+    async (provider: Provider) => {
+      try {
+        await providersApi.removeFromLiveConfig(provider.id, activeApp);
+        await queryClient.invalidateQueries({
+          queryKey: ["providers", activeApp],
+        });
+        if (activeApp === "zcode") {
+          await invalidateZcodeProviderCaches(queryClient);
+        }
+        toast.success(
+          t("notifications.removeFromConfigSuccess", {
+            defaultValue: "已从配置移除",
+          }),
+          { closeButton: true },
+        );
+      } catch (error) {
+        const rawDetail = extractErrorMessage(error);
+        const detail =
+          (appHas(activeApp, "piFamily")
+            ? translatePiProviderMutationError(rawDetail, t)
+            : "") ||
+          rawDetail ||
+          t("common.unknown");
+        toast.error(
+          t("notifications.removeFromConfigFailed", {
+            defaultValue: "从配置移除失败: {{error}}",
+            error: detail,
+          }),
+        );
+      } finally {
+        if (appHas(activeApp, "piFamily")) {
+          await invalidatePiProviderCaches(queryClient, activeApp);
+        }
+      }
+    },
+    [activeApp, queryClient, t],
+  );
+
   return {
     addProvider,
     updateProvider,
     switchProvider,
     deleteProvider,
+    removeFromLiveConfig,
   };
 }

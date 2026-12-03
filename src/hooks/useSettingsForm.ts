@@ -41,6 +41,7 @@ function normalizeSettings(
       data.preserveCodexOfficialAuthOnSwitch ?? false,
     syncCodexDesktopModel: data.syncCodexDesktopModel ?? true,
     codexStackClassicTools: data.codexStackClassicTools ?? true,
+    sessionAutoSyncEnabled: data.sessionAutoSyncEnabled ?? true,
     ...sanitizeDirectoryFields(data),
     language: normalizeLanguage(data.language ?? readPersistedLanguage()),
   };
@@ -105,6 +106,7 @@ export function useSettingsForm(): UseSettingsFormResult {
             preserveCodexOfficialAuthOnSwitch: false,
             syncCodexDesktopModel: true,
             codexStackClassicTools: true,
+            sessionAutoSyncEnabled: true,
             language: readPersistedLanguage(),
           } as SettingsFormState);
 

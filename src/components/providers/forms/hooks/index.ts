@@ -11,3 +11,4 @@ export {
   useDraftEditorProjection,
   type EditorBaseChange,
 } from "./useDraftEditorProjection";
+export { useZcodeFormState, ZCODE_DEFAULT_CONFIG } from "./useZcodeFormState";

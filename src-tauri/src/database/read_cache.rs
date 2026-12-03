@@ -2,8 +2,12 @@
 //! SQLite update hooks invalidate affected tables, and the backup API invalidates
 //! hook-backed caches. The disk-backed failover reader checks SQLite commits directly.
 
-use super::dao::failover::FailoverReader;
-use crate::{error::AppError, provider::Provider, proxy::types::AppProxyConfig};
+use super::{dao::failover::FailoverReader, Database};
+use crate::{
+    error::AppError,
+    provider::Provider,
+    proxy::{types::AppProxyConfig, usage::calculator::ModelPricing},
+};
 use std::{
     collections::HashMap,
     sync::{
@@ -67,7 +71,9 @@ impl<V: Clone> ReadCache<V> {
 #[derive(Default)]
 pub(crate) struct ProxyReadCache {
     pub proxy: ReadCache<AppProxyConfig>,
+    pub pricing_source: ReadCache<String>,
     pub settings: ReadCache<Option<String>>,
+    pub pricing: ReadCache<Option<ModelPricing>>,
     pub providers: ReadCache<Option<Provider>>,
     pub provider_exists: ReadCache<bool>,
     pub current_provider: ReadCache<Option<String>>,
@@ -78,8 +84,12 @@ pub(crate) struct ProxyReadCache {
 impl ProxyReadCache {
     pub(super) fn invalidate_table(&self, table: &str) {
         match table {
-            "proxy_config" => self.proxy.invalidate(),
+            "proxy_config" => {
+                self.proxy.invalidate();
+                self.pricing_source.invalidate();
+            }
             "settings" => self.settings.invalidate(),
+            "model_pricing" => self.pricing.invalidate(),
             "providers" | "provider_endpoints" => {
                 self.providers.invalidate();
                 self.provider_exists.invalidate();
@@ -91,9 +101,26 @@ impl ProxyReadCache {
     }
 
     pub(super) fn invalidate_all(&self) {
-        for table in ["proxy_config", "settings", "providers"] {
+        for table in ["proxy_config", "settings", "model_pricing", "providers"] {
             self.invalidate_table(table);
         }
+    }
+}
+
+impl Database {
+    pub(crate) fn cached_model_pricing(
+        &self,
+        model: &str,
+    ) -> Result<Option<ModelPricing>, AppError> {
+        self.read_cache.pricing.get_or_load(model, || {
+            let conn = super::lock_conn!(self.conn);
+            crate::services::usage_stats::find_model_pricing_row(&conn, model)?
+                .map(|(input, output, cache_read, cache_creation)| {
+                    ModelPricing::from_strings(&input, &output, &cache_read, &cache_creation)
+                        .map_err(|e| AppError::Database(format!("解析定价数据失败: {e}")))
+                })
+                .transpose()
+        })
     }
 }
 
@@ -153,6 +180,7 @@ mod tests {
             .unwrap();
 
         db.get_proxy_config_for_app(&AppType::Claude).await.unwrap();
+        db.get_pricing_model_source(&AppType::Claude).await.unwrap();
         for key in [
             "rectifier_config",
             "optimizer_config",
@@ -160,6 +188,7 @@ mod tests {
         ] {
             db.get_setting(key).unwrap();
         }
+        db.cached_model_pricing("unknown-test-model").unwrap();
         db.provider_exists("cached", &AppType::Claude).unwrap();
         db.get_provider_by_id("cached", &AppType::Claude).unwrap();
         db.get_current_provider(&AppType::Claude).unwrap();
@@ -178,10 +207,17 @@ mod tests {
                         .get_proxy_config_for_app(&AppType::Claude)
                         .await
                         .unwrap();
+                    worker_db
+                        .get_pricing_model_source(&AppType::Claude)
+                        .await
+                        .unwrap();
                 });
             worker_db.get_rectifier_config().unwrap();
             worker_db.get_optimizer_config().unwrap();
             worker_db.get_privacy_filter_config().unwrap();
+            worker_db
+                .cached_model_pricing("unknown-test-model")
+                .unwrap();
             assert!(worker_db
                 .provider_exists("cached", &AppType::Claude)
                 .unwrap());
@@ -210,6 +246,17 @@ mod tests {
                 .unwrap()
                 .max_retries,
             2
+        );
+        assert_eq!(
+            db.get_pricing_model_source(&AppType::Claude).await.unwrap(),
+            "response"
+        );
+        db.set_pricing_model_source(&AppType::Claude, "request")
+            .await
+            .unwrap();
+        assert_eq!(
+            db.get_pricing_model_source(&AppType::Claude).await.unwrap(),
+            "request"
         );
         assert!(!db.get_privacy_filter_config().unwrap().enabled);
         db.set_privacy_filter_config(&PrivacyFilterConfig {
@@ -252,6 +299,52 @@ mod tests {
         assert!(db.get_privacy_filter_config().unwrap().enabled);
         db.conn.lock().unwrap().execute_batch("ROLLBACK").unwrap();
         assert!(!db.get_privacy_filter_config().unwrap().enabled);
+
+        assert!(db.cached_model_pricing("cache-fixture").unwrap().is_none());
+        db.conn
+            .lock()
+            .unwrap()
+            .execute(
+                "INSERT INTO model_pricing (model_id, display_name, input_cost_per_million, output_cost_per_million) VALUES ('cache-fixture', 'test', '3', '6')",
+                [],
+            )
+            .unwrap();
+        assert_eq!(
+            db.cached_model_pricing("cache-fixture")
+                .unwrap()
+                .unwrap()
+                .input_cost_per_million
+                .to_string(),
+            "3"
+        );
+        db.conn
+            .lock()
+            .unwrap()
+            .execute_batch("BEGIN; UPDATE model_pricing SET input_cost_per_million = '9' WHERE model_id = 'cache-fixture';")
+            .unwrap();
+        assert_eq!(
+            db.cached_model_pricing("cache-fixture")
+                .unwrap()
+                .unwrap()
+                .input_cost_per_million
+                .to_string(),
+            "9"
+        );
+        db.conn.lock().unwrap().execute_batch("ROLLBACK").unwrap();
+        assert_eq!(
+            db.cached_model_pricing("cache-fixture")
+                .unwrap()
+                .unwrap()
+                .input_cost_per_million
+                .to_string(),
+            "3"
+        );
+        db.conn
+            .lock()
+            .unwrap()
+            .execute("DELETE FROM model_pricing", [])
+            .unwrap();
+        assert!(db.cached_model_pricing("cache-fixture").unwrap().is_none());
 
         let mut provider =
             Provider::with_id("cached".into(), "Old".into(), serde_json::json!({}), None);
