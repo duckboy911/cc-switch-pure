@@ -13,6 +13,7 @@ use super::domain::{
     TargetAgentSnapshot, UpdateProviderInput,
 };
 use super::error::CoreError;
+use super::export_import::{self, ExportProvidersResult, ImportProvidersResult};
 use super::fs_atomic::{atomic_write_private, resolve_symlink_target};
 use super::live_engine::{read_live_config, safe_write_live_config, WriteOutcome};
 use super::paths::EnvironmentPaths;
@@ -223,6 +224,45 @@ impl SwitchService {
         Ok(self.build_snapshot(&store, target_agent))
     }
 
+    pub fn export_providers_json(&self) -> Result<String, CoreError> {
+        let _store_guard = lock_unpoisoned(&self.store_lock);
+        let store = store::load_store(&self.paths.store_file())?;
+        export_import::serialize_providers_export(&store.providers)
+    }
+
+    pub fn export_providers_to_path(
+        &self,
+        target_path: &Path,
+    ) -> Result<ExportProvidersResult, CoreError> {
+        export_import::validate_file_path(target_path, "导出文件路径不能为空")?;
+        let _store_guard = lock_unpoisoned(&self.store_lock);
+        let store = store::load_store(&self.paths.store_file())?;
+        export_import::write_providers_export(target_path, &store.providers)
+    }
+
+    pub fn import_providers_json(
+        &self,
+        raw_json: &str,
+    ) -> Result<ImportProvidersResult, CoreError> {
+        let parsed = export_import::parse_and_validate_export_json(raw_json)?;
+        let _store_guard = lock_unpoisoned(&self.store_lock);
+        let store_path = self.paths.store_file();
+        let mut store = store::load_store(&store_path)?;
+        let result = export_import::merge_imported_providers(&mut store, parsed);
+        if result.imported_count > 0 {
+            store::save_store(&store_path, &store)?;
+        }
+        Ok(result)
+    }
+
+    pub fn import_providers_from_path(
+        &self,
+        source_path: &Path,
+    ) -> Result<ImportProvidersResult, CoreError> {
+        let raw_json = export_import::read_export_file(source_path)?;
+        self.import_providers_json(&raw_json)
+    }
+
     fn apply_provider_to_live_config(
         &self,
         target_agent: TargetAgent,
@@ -350,7 +390,7 @@ impl SwitchService {
     }
 }
 
-fn validate_provider_name(raw: &str) -> Result<String, CoreError> {
+pub(crate) fn validate_provider_name(raw: &str) -> Result<String, CoreError> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return Err(CoreError::Validation("名称不能为空".to_string()));
@@ -358,7 +398,7 @@ fn validate_provider_name(raw: &str) -> Result<String, CoreError> {
     Ok(trimmed.to_string())
 }
 
-fn validate_and_normalize_spec(spec: &ProviderSpec) -> Result<ProviderSpec, CoreError> {
+pub(crate) fn validate_and_normalize_spec(spec: &ProviderSpec) -> Result<ProviderSpec, CoreError> {
     match spec {
         ProviderSpec::ClaudeCode(settings) => {
             let normalized = validate_and_normalize_claude_settings(settings)?;

@@ -1,8 +1,13 @@
+use std::path::Path;
+
 use tauri::State;
 
 use crate::AppState;
 
-use crate::core::{CreateProviderInput, TargetAgent, TargetAgentSnapshot, UpdateProviderInput};
+use crate::core::{
+    CreateProviderInput, ExportProvidersResult, ImportProvidersResult, TargetAgent,
+    TargetAgentSnapshot, UpdateProviderInput,
+};
 
 #[tauri::command]
 pub fn get_target_agent_snapshot(
@@ -70,5 +75,27 @@ pub fn switch_provider(
     state
         .service
         .switch_provider(target_agent, &provider_id)
+        .map_err(|err| err.to_string())
+}
+
+#[tauri::command]
+pub fn export_providers(
+    state: State<'_, AppState>,
+    path: String,
+) -> Result<ExportProvidersResult, String> {
+    state
+        .service
+        .export_providers_to_path(Path::new(&path))
+        .map_err(|err| err.to_string())
+}
+
+#[tauri::command]
+pub fn import_providers(
+    state: State<'_, AppState>,
+    path: String,
+) -> Result<ImportProvidersResult, String> {
+    state
+        .service
+        .import_providers_from_path(Path::new(&path))
         .map_err(|err| err.to_string())
 }
