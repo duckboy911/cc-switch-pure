@@ -163,7 +163,10 @@ fn installed_and_portable_launches_share_user_data_dir_without_writing_exe_folde
         .get_snapshot(TargetAgent::ClaudeCode)
         .expect("load shared store");
     assert_eq!(loaded.providers.len(), 1);
-    assert_eq!(loaded.active_provider_id.as_deref(), Some(relay_id.as_str()));
+    assert_eq!(
+        loaded.active_provider_id.as_deref(),
+        Some(relay_id.as_str())
+    );
 
     let official = claude_official_input("Official", "sk-ant-official-0002");
     let updated = portable_service
