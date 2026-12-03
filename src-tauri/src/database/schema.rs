@@ -2693,7 +2693,7 @@ impl Database {
         Self::validate_identifier(table, "表名")?;
         Self::validate_identifier(column, "列名")?;
 
-        let sql = format!("PRAGMA table_info("{table}");");
+        let sql = format!(r#"PRAGMA table_info("{table}");"#);
         let mut stmt = conn
             .prepare(&sql)
             .map_err(|e| AppError::Database(format!("读取表结构失败: {e}")))?;
@@ -2729,7 +2729,7 @@ impl Database {
             return Ok(false);
         }
 
-        let sql = format!("ALTER TABLE "{table}" ADD COLUMN "{column}" {definition};");
+        let sql = format!(r#"ALTER TABLE "{table}" ADD COLUMN "{column}" {definition};"#);
         conn.execute(&sql, [])
             .map_err(|e| AppError::Database(format!("为表 {table} 添加列 {column} 失败: {e}")))?;
         log::info!("已为表 {table} 添加缺失列 {column}");

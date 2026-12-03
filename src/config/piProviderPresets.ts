@@ -52,12 +52,6 @@ const OPENAI_COMPLETIONS_COMPAT = {
   maxTokensField: "max_tokens",
 } as const;
 
-const DEEPSEEK_THINKING_COMPAT = {
-  ...OPENAI_COMPLETIONS_COMPAT,
-  requiresReasoningContentOnAssistantMessages: true,
-  thinkingFormat: "deepseek",
-} as const;
-
 // 1823/132248: thinking.type defaults to "enabled"; disabling requires an explicit
 // {"type":"disabled"}. The same doc says reasoning_content need not be echoed back
 // on multi-turn, so we don't reuse DEEPSEEK_THINKING_COMPAT wholesale.

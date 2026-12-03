@@ -1,5 +1,6 @@
 import type { ProviderCategory, ZCodeProviderConfig } from "../types";
 import type { PresetTheme, TemplateValueConfig } from "./claudeProviderPresets";
+import type { PresetFamilyFields } from "./presetFamilies";
 
 /**
  * ZCode provider "kind" options (config.json provider.<id>.kind).
@@ -11,8 +12,9 @@ export const zcodeProviderKinds = [
   { value: "openai", label: "OpenAI" },
 ] as const;
 
-export interface ZCodeProviderPreset {
+export interface ZCodeProviderPreset extends PresetFamilyFields {
   name: string;
+  nameKey?: string;
   websiteUrl: string;
   apiKeyUrl?: string;
   settingsConfig: ZCodeProviderConfig;

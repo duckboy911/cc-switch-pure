@@ -171,11 +171,11 @@ function App() {
   const editProviderStore = useCreateEditProviderStore();
   useEffect(() => preloadOnIdle(loadAddProviderDialog), []);
   useEffect(() => {
-    return preloadOnIdle(() => {
-      void syncModelsDevPricingOnStartup().catch((error) => {
+    return preloadOnIdle(() =>
+      syncModelsDevPricingOnStartup().catch((error) => {
         console.warn("[models.dev] Startup pricing sync failed", error);
-      });
-    });
+      }),
+    );
   }, []);
   useUsageEventBridge();
   const [deleteTarget, setDeleteTarget] = useState<Provider | null>(null);
@@ -620,11 +620,11 @@ function App() {
       } else if (activeApp === "pi") {
         const state = await queryClient
           .fetchQuery({
-            queryKey: piKeys.currentState("pi"),
-            queryFn: () => piApi.getCurrentState(),
+            queryKey: piKeys.currentState,
+            queryFn: () => piApi.getCurrentState("pi"),
           })
           .catch(() => null);
-        state?.liveProviderIds?.forEach((id) => taken.add(id));
+        state?.enabledProviderIds?.forEach((id) => taken.add(id));
         addToLive = false;
       }
       const baseKey = `${provider.id}-copy`;
@@ -665,7 +665,7 @@ function App() {
       }
     }
 
-    await addProvider(duplicatedProvider, { addToLive });
+    await addProvider({ ...duplicatedProvider, addToLive });
   };
 
   const handleImportSuccess = async () => {
