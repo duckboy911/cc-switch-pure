@@ -1,0 +1,26 @@
+pub mod commands;
+pub mod core;
+
+use crate::core::{EnvironmentPaths, SwitchService};
+
+pub struct AppState {
+    pub service: SwitchService,
+}
+
+pub fn run() {
+    let paths = EnvironmentPaths::from_system().expect("无法解析用户主目录路径");
+    let state = AppState {
+        service: SwitchService::new(paths),
+    };
+
+    tauri::Builder::default()
+        .plugin(tauri_plugin_dialog::init())
+        .manage(state)
+        .invoke_handler(tauri::generate_handler![
+            commands::get_target_agent_snapshot,
+            commands::add_provider,
+            commands::switch_provider,
+        ])
+        .run(tauri::generate_context!())
+        .expect("启动 CC Switch Pure 失败");
+}
