@@ -1,13 +1,13 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
-  "productName": "cc-switch",
+  "productName": "cc-switch-pure",
   "bundle": {
     "linux": {
       "deb": {
-        "desktopTemplate": "desktop/cc-switch.desktop.hbs"
+        "desktopTemplate": "desktop/cc-switch-pure.desktop.hbs"
       },
       "rpm": {
-        "desktopTemplate": "desktop/cc-switch.desktop.hbs"
+        "desktopTemplate": "desktop/cc-switch-pure.desktop.hbs"
       }
     }
   }

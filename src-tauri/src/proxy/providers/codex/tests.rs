@@ -1,5 +1,4 @@
 use super::*;
-use crate::provider::ProviderMeta;
 use serde_json::json;
 
 fn create_provider(config: serde_json::Value) -> Provider {

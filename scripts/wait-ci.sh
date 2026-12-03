@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 BRANCH="${1:-$(git rev-parse --abbrev-ref HEAD)}"
-HEAD_SHA="${2:-$(git rev-parse HEAD)}"
+HEAD_SHA="$(git rev-parse "${2:-HEAD}")"
 WORKFLOW="${3:-ci.yml}"
 
 RUN_ID=""
@@ -23,22 +23,37 @@ while true; do
     sleep 8
     continue
   fi
-  STATUS=$(echo "$OUT" | jq -r .status)
+  STATUS=$(printf '%s' "$OUT" | python3 -c 'import sys,json; print(json.load(sys.stdin).get("status",""))')
   if [ "$STATUS" = "completed" ]; then
-    CONCL=$(echo "$OUT" | jq -r .conclusion)
-    URL=$(echo "$OUT" | jq -r .url)
+    CONCL=$(printf '%s' "$OUT" | python3 -c 'import sys,json; print(json.load(sys.stdin).get("conclusion",""))')
+    URL=$(printf '%s' "$OUT" | python3 -c 'import sys,json; print(json.load(sys.stdin).get("url",""))')
     echo "Run $RUN_ID completed: $CONCL ($URL)"
-    echo "$OUT" | jq -r '.jobs[] | "  [\(.conclusion // .status)] \(.name) (id=\(.databaseId))"'
+    printf '%s' "$OUT" | python3 -c '
+import sys, json
+d = json.load(sys.stdin)
+for j in d.get("jobs", []):
+    c = j.get("conclusion") or j.get("status")
+    name = j["name"]
+    jid = j["databaseId"]
+    print(f"  [{c}] {name} (id={jid})")
+'
     if [ "$CONCL" != "success" ]; then
       echo "=== FAILED JOB LOGS (filtered) ==="
-      for JID in $(echo "$OUT" | jq -r '.jobs[] | select(.conclusion == "failure") | .databaseId'); do
-        JNAME=$(echo "$OUT" | jq -r ".jobs[] | select(.databaseId == $JID) | .name")
+      FAILED_JOBS=$(printf '%s' "$OUT" | python3 -c '
+import sys, json
+d = json.load(sys.stdin)
+for j in d.get("jobs", []):
+    if j.get("conclusion") == "failure":
+        print(str(j["databaseId"]) + "\t" + j["name"])
+')
+      while IFS=$'\t' read -r JID JNAME; do
+        [ -z "$JID" ] && continue
         echo "--- FAIL: $JNAME (job $JID) ---"
         gh api "repos/duckboy911/cc-switch-pure/actions/jobs/$JID/logs" 2>/dev/null \
           | sed -E 's/^[0-9TZ:.-]+ //' \
-          | grep -E "error(\[E[0-9]+\])?:|-->|Diff in|TS[0-9]+:|FAIL |AssertionError|panicked|cannot find|unresolved import|no method named|mismatched types|not found in|##\[error\]" \
-          | head -n 120 || true
-      done
+          | grep -E "error(\[E[0-9]+\])?:|-->|Diff in|TS[0-9]+:|FAIL |AssertionError|panicked|cannot find|unresolved import|no method named|mismatched types|not found in|##\[error\]|ERR_PNPM|Cannot find" \
+          | head -n 160 || true
+      done <<< "$FAILED_JOBS"
       exit 1
     fi
     exit 0

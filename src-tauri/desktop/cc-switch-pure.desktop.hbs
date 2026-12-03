@@ -1,0 +1,16 @@
+[Desktop Entry]
+# The desktop entry must be installed as `cc-switch-pure.desktop` because that is the
+# application id of this binary on Wayland. Keep in sync with src-tauri/tauri.linux.conf.json.
+Name=CC Switch Pure
+Categories={{categories}}
+{{#if comment}}
+Comment={{comment}}
+{{/if}}
+Exec={{exec}}
+StartupWMClass={{exec}}
+Icon={{icon}}
+Terminal=false
+Type=Application
+{{#if mime_type}}
+MimeType={{mime_type}}
+{{/if}}

@@ -91,7 +91,6 @@ pub use codex::{
     should_convert_codex_responses_to_anthropic, should_convert_codex_responses_to_chat,
     strip_codex_hosted_web_search, strip_codex_openai_only_request_fields,
 };
-pub use gemini::GeminiAdapter;
 
 /// 供应商类型枚举
 ///

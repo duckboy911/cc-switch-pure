@@ -17,7 +17,7 @@ mod schema;
 mod tests;
 
 // DAO 类型导出供外部使用
-pub(crate) use dao::providers_seed::{is_official_seed_id, CODEX_OFFICIAL_PROVIDER_ID};
+pub(crate) use dao::providers_seed::CODEX_OFFICIAL_PROVIDER_ID;
 pub use dao::FailoverQueueItem;
 pub use dao::UnreadableEntry;
 

@@ -7,7 +7,7 @@ use serde_json::json;
 use std::collections::HashMap;
 
 #[test]
-fn schema_creates_only_the_six_core_tables() {
+fn schema_creates_only_the_six_core_tables() -> Result<(), AppError> {
     let db = Database::memory().expect("memory db");
     let conn = lock_conn!(db.conn);
 
@@ -42,6 +42,7 @@ fn schema_creates_only_the_six_core_tables() {
         .collect::<Result<Vec<_>, _>>()
         .unwrap();
     assert_eq!(proxy_apps, vec!["claude", "codex"]);
+    Ok(())
 }
 
 #[test]
@@ -192,7 +193,7 @@ fn ensure_incremental_auto_vacuum_rebuilds_existing_file_db() {
 }
 
 #[test]
-fn incremental_vacuum_reclaims_entire_freelist() {
+fn incremental_vacuum_reclaims_entire_freelist() -> Result<(), AppError> {
     let db = Database::memory().expect("memory db");
     let conn = lock_conn!(db.conn);
     let payload = "x".repeat(64 * 1024);
@@ -209,6 +210,7 @@ fn incremental_vacuum_reclaims_entire_freelist() {
         .query_row("PRAGMA freelist_count;", [], |row| row.get(0))
         .unwrap();
     assert_eq!(freelist, 0);
+    Ok(())
 }
 
 #[test]

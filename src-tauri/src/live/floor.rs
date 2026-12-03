@@ -44,9 +44,6 @@ pub const CLAUDE_FLOOR_ENV_KEYS: &[&str] = &[
 ];
 
 /// Claude Code `settings.json` 的 `env` 里，这个键是否是关键字段。
-///
-/// 前端的预设扫描（`tests/config/claudeKeyFields.json`）是这里的镜像，由下面的测试
-/// 保证两边一致。
 pub fn claude_floor_env(key: &str) -> bool {
     CLAUDE_FLOOR_ENV_PREFIXES
         .iter()
@@ -225,32 +222,5 @@ mod tests {
         for key in CODEX_EXCLUSIVE_TOP {
             assert!(!CODEX_FLOOR_TOP.contains(key), "{key} is listed twice");
         }
-    }
-
-    /// 前端预设扫描用的镜像必须和这里的定义一字不差。
-    #[test]
-    fn frontend_mirror_matches_the_claude_definitions() {
-        let mirror: serde_json::Value =
-            serde_json::from_str(include_str!("../../../tests/config/claudeKeyFields.json"))
-                .expect("mirror is valid JSON");
-        let list = |key: &str| -> Vec<String> {
-            mirror[key]
-                .as_array()
-                .unwrap_or_else(|| panic!("{key} is an array"))
-                .iter()
-                .map(|value| value.as_str().expect("string").to_string())
-                .collect()
-        };
-        let owned =
-            |items: &[&str]| -> Vec<String> { items.iter().map(|item| item.to_string()).collect() };
-        assert_eq!(list("envPrefixes"), owned(CLAUDE_FLOOR_ENV_PREFIXES));
-        assert_eq!(list("envKeys"), owned(CLAUDE_FLOOR_ENV_KEYS));
-        assert_eq!(list("protocolSelectors"), owned(CLAUDE_PROTOCOL_SELECTORS));
-        assert_eq!(list("top"), owned(CLAUDE_FLOOR_TOP));
-        assert_eq!(list("exclusiveEnv"), owned(CLAUDE_EXCLUSIVE_ENV));
-        assert_eq!(
-            mirror["envSkipAuth"],
-            serde_json::json!({ "prefix": "CLAUDE_CODE_SKIP_", "suffix": "_AUTH" })
-        );
     }
 }

@@ -4700,6 +4700,15 @@ async fn editing_an_stacked_codex_provider_rewrites_the_catalog() {
     assert_eq!(slugs, vec!["gpt-a", "ccs-deepseek/deepseek-v5"]);
 }
 
+fn catalog_slugs() -> Vec<String> {
+    codex_catalog()["models"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|m| m["slug"].as_str().unwrap().to_string())
+        .collect()
+}
+
 /// 「已添加」列表拖动排序：名单按 sort_index 重排，合并目录跟着重写；顺序没变时不写。
 #[tokio::test]
 #[serial]

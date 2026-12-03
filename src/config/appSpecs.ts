@@ -52,6 +52,11 @@ export const ROUTE_MODE_APP_IDS: AppIdWith<"routeMode">[] = [
   ...APP_IDS_WITH.localProxy,
 ];
 
+/** 是否为已知受支持的应用 ID（claude / codex） */
+export function isAppId(app: string): app is AppId {
+  return Object.prototype.hasOwnProperty.call(APP_SPECS, app);
+}
+
 /** `app` 支持 `cap`；不认识的应用 ID 为 false */
 export function appHas<Cap extends keyof AppCaps>(
   app: string,

@@ -42,9 +42,10 @@ function presetBaseUrl(appId: AppId, preset: PresetEntry["preset"]): string {
     const config = (preset as CodexProviderPreset).config;
     return typeof config === "string" ? (extractCodexBaseUrl(config) ?? "") : "";
   }
-  const env = (preset as ProviderPreset).settingsConfig?.env as
+  const settings = (preset as ProviderPreset).settingsConfig as
     | Record<string, unknown>
     | undefined;
+  const env = settings?.env as Record<string, unknown> | undefined;
   return typeof env?.ANTHROPIC_BASE_URL === "string"
     ? env.ANTHROPIC_BASE_URL
     : "";

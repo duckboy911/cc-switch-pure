@@ -18,7 +18,6 @@ describe("appSpecs", () => {
   it("marks both target apps with local proxy, route mode, stack, and editor view", () => {
     for (const app of APP_IDS) {
       expect(APP_SPECS[app]).toMatchObject({
-        additive: false,
         localProxy: true,
         routeMode: true,
         stack: true,

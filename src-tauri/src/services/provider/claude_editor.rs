@@ -124,12 +124,12 @@ fn switched(state: &AppState, settings_config: &Value) -> Result<Value, AppError
     let pre = read_current(&file.path)?;
     let (live, _) = patch_json::parse(&file.path, pre.as_deref())?;
     let prev = live_exclusive_owner(state)?;
-    project_onto(
+    Ok(project_onto(
         &file.path,
         &live,
         prev.as_ref(),
         &ClaudeProjection::of(settings_config),
-    )
+    )?)
 }
 
 /// live 里的独有字段是谁带进来的：接上代理时是代理契约，否则是直连指针指向的供应商。
