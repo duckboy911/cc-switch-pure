@@ -211,6 +211,18 @@ export const handlers = [
     success(false),
   ),
 
+  http.post(`${TAURI_ENDPOINT}/sync_codex_desktop_model_state`, () =>
+    success({
+      model: "deepseek-flash",
+      reasoningEffort: "high",
+      desktopDetected: true,
+      sqliteUpdated: true,
+      jsonUpdated: true,
+      catalogWritten: true,
+      warnings: [],
+    }),
+  ),
+
   http.post(`${TAURI_ENDPOINT}/restart_codex_app_server_daemon`, () =>
     success("restarted"),
   ),

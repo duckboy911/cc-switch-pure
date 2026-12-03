@@ -54,6 +54,7 @@ describe("useSettingsForm Hook", () => {
       data: {
         useAppWindowControls: undefined,
         preserveCodexOfficialAuthOnSwitch: undefined,
+        syncCodexDesktopModel: undefined,
         codexStackClassicTools: undefined,
         claudeConfigDir: "  /Users/demo  ",
         codexConfigDir: "   ",
@@ -75,6 +76,7 @@ describe("useSettingsForm Hook", () => {
       expect.objectContaining({
         useAppWindowControls: false,
         preserveCodexOfficialAuthOnSwitch: false,
+        syncCodexDesktopModel: true,
         codexStackClassicTools: true,
         claudeConfigDir: "/Users/demo",
         codexConfigDir: undefined,

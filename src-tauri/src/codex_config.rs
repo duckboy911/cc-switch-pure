@@ -3612,6 +3612,13 @@ pub(crate) fn resolve_cc_switch_catalog_path(
 /// is unparseable, has no `models` array, or yields zero valid entries.
 fn build_simplified_catalog_from_texts(config_text: &str, catalog_text: &str) -> Option<Value> {
     let catalog: Value = serde_json::from_str(catalog_text).ok()?;
+    if catalog
+        .get(crate::services::provider::codex_desktop::AUTO_DESKTOP_CATALOG_MARKER)
+        .and_then(Value::as_bool)
+        == Some(true)
+    {
+        return None;
+    }
     let models = catalog.get("models").and_then(|m| m.as_array())?;
 
     let default_context_window =

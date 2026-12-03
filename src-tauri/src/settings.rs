@@ -123,6 +123,9 @@ pub struct AppSettings {
     /// Keep Codex ChatGPT login material in auth.json when switching to third-party providers.
     #[serde(default)]
     pub preserve_codex_official_auth_on_switch: bool,
+    /// Sync active Codex model & minimal model catalog for Codex Desktop 26.1117+.
+    #[serde(default = "default_true")]
+    pub sync_codex_desktop_model: bool,
     /// Pre-exhaustion protection for ChatGPT requests passing through the Codex proxy.
     #[serde(default)]
     pub codex_quota_protection: CodexQuotaProtection,
@@ -211,6 +214,7 @@ impl Default for AppSettings {
             enable_failover_toggle: false,
             show_provider_search: true,
             preserve_codex_official_auth_on_switch: false,
+            sync_codex_desktop_model: true,
             codex_quota_protection: CodexQuotaProtection::default(),
             codex_proxy_without_official_login: false,
             unify_codex_session_history: false,
@@ -548,6 +552,10 @@ pub fn get_override_dir(app: &AppType) -> Option<PathBuf> {
 
 pub fn preserve_codex_official_auth_on_switch() -> bool {
     read_settings().preserve_codex_official_auth_on_switch
+}
+
+pub fn sync_codex_desktop_model() -> bool {
+    read_settings().sync_codex_desktop_model
 }
 
 pub fn codex_proxy_without_official_login() -> bool {

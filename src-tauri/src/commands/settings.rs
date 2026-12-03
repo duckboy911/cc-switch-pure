@@ -29,6 +29,16 @@ pub async fn codex_forces_multi_agent_v2() -> Result<bool, String> {
 }
 
 #[tauri::command]
+pub async fn sync_codex_desktop_model_state(
+    state: tauri::State<'_, crate::store::AppState>,
+) -> Result<crate::services::provider::codex_desktop::DesktopSyncReport, String> {
+    super::run_db_task(&state, |state| {
+        crate::services::provider::sync_codex_desktop_model_now(state)
+    })
+    .await
+}
+
+#[tauri::command]
 pub async fn save_settings(
     state: tauri::State<'_, crate::store::AppState>,
     settings: crate::settings::AppSettings,
@@ -49,6 +59,8 @@ pub async fn save_settings(
         merged.codex_proxy_without_official_login != existing.codex_proxy_without_official_login;
     let preserve_login_changed = merged.preserve_codex_official_auth_on_switch
         != existing.preserve_codex_official_auth_on_switch;
+    let sync_desktop_model_changed =
+        merged.sync_codex_desktop_model != existing.sync_codex_desktop_model;
 
     tauri::async_runtime::spawn_blocking(move || crate::settings::update_settings(merged))
         .await
@@ -104,6 +116,28 @@ pub async fn save_settings(
             }
             return Err(format!(
                 "「非接管切换时保留官方登录」未生效（Codex 配置重写失败） (\"Keep official login for direct switches\" did not take effect: rewriting the Codex config failed): {err}"
+            ));
+        }
+    }
+
+    // 「同步 Codex 桌面端默认模型」变更后，立即按当前模式重写正在使用的 Codex 供应商，
+    // 补齐或撤销最小模型目录并刷新桌面端状态；失败回滚。
+    if sync_desktop_model_changed {
+        let state_clone = state.inner().clone();
+        let reapply_res = tauri::async_runtime::spawn_blocking(move || {
+            crate::services::provider::reapply_current_codex_for_desktop_sync(&state_clone)
+        })
+        .await
+        .map_err(|error| format!("Codex 桌面端同步任务失败: {error}"))?;
+        if let Err(err) = reapply_res {
+            log::warn!("「同步 Codex 桌面端默认模型」变更后重写 Codex 配置失败，回滚设置: {err}");
+            let mut rollback = crate::settings::get_settings();
+            rollback.sync_codex_desktop_model = existing.sync_codex_desktop_model;
+            if let Err(rollback_err) = crate::settings::update_settings(rollback) {
+                log::error!("回滚「同步 Codex 桌面端默认模型」设置失败: {rollback_err}");
+            }
+            return Err(format!(
+                "「同步 Codex 桌面端默认模型」未生效（Codex 配置重写失败） (\"Sync Codex Desktop default model\" did not take effect: rewriting the Codex config failed): {err}"
             ));
         }
     }

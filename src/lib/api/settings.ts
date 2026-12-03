@@ -10,6 +10,16 @@ export interface ConfigTransferResult {
   warning?: string;
 }
 
+export interface CodexDesktopSyncReport {
+  model: string;
+  reasoningEffort?: string | null;
+  desktopDetected: boolean;
+  sqliteUpdated: boolean;
+  jsonUpdated: boolean;
+  catalogWritten: boolean;
+  warnings: string[];
+}
+
 export const settingsApi = {
   async get(): Promise<Settings> {
     return await invoke("get_settings");
@@ -22,6 +32,11 @@ export const settingsApi = {
   /** Codex 的 config.toml 是否用 [features] multi_agent_v2 强制了新版子 agent 工具 */
   async codexForcesMultiAgentV2(): Promise<boolean> {
     return await invoke("codex_forces_multi_agent_v2");
+  },
+
+  /** 手动同步当前 Codex 供应商模型到 Codex 桌面端（26.1117+）状态文件 */
+  async syncCodexDesktopModelState(): Promise<CodexDesktopSyncReport> {
+    return await invoke("sync_codex_desktop_model_state");
   },
 
   async restart(): Promise<boolean> {

@@ -149,6 +149,7 @@ export interface Settings {
   enableFailoverToggle?: boolean;
   showProviderSearch?: boolean;
   preserveCodexOfficialAuthOnSwitch?: boolean;
+  syncCodexDesktopModel?: boolean;
   codexProxyWithoutOfficialLogin?: boolean;
   codexStackClassicTools?: boolean;
   codexStackSubagentModel?: string;

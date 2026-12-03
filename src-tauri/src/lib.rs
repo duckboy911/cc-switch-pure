@@ -766,6 +766,7 @@ pub fn run() {
             commands::get_settings,
             commands::save_settings,
             commands::codex_forces_multi_agent_v2,
+            commands::sync_codex_desktop_model_state,
             commands::restart_app,
             commands::get_app_config_dir_override,
             commands::set_app_config_dir_override,

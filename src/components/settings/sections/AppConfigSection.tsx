@@ -1,10 +1,14 @@
+import { useState } from "react";
 import { useTranslation } from "react-i18next";
-import { Loader2 } from "lucide-react";
+import { Loader2, RefreshCw } from "lucide-react";
 import type {
   ResolvedDirectories,
   SettingsFormState,
 } from "@/hooks/useSettings";
 import type { Settings } from "@/types";
+import { settingsApi } from "@/lib/api";
+import { toast } from "@/lib/toast";
+import { extractErrorMessage } from "@/utils/errorUtils";
 import { Button } from "@/components/ui/button";
 import { DirectoryInput } from "@/components/settings/DirectorySettings";
 import {
@@ -58,6 +62,42 @@ export function AppConfigSection({
   onSaveDirectories,
 }: AppConfigSectionProps) {
   const { t } = useTranslation();
+  const [syncingCodexDesktop, setSyncingCodexDesktop] = useState(false);
+
+  const handleSyncCodexDesktop = async () => {
+    setSyncingCodexDesktop(true);
+    try {
+      const report = await settingsApi.syncCodexDesktopModelState();
+      if (!report.desktopDetected) {
+        toast.info(
+          t("settings.syncCodexDesktopModelNotDetected", {
+            model: report.model,
+          }),
+        );
+      } else if (report.warnings.length > 0) {
+        toast.warning(
+          t("settings.syncCodexDesktopModelPartialWarning", {
+            model: report.model,
+            warning: report.warnings.join("; "),
+          }),
+        );
+      } else {
+        toast.success(
+          t("settings.syncCodexDesktopModelSuccess", {
+            model: report.model,
+          }),
+        );
+      }
+    } catch (error) {
+      toast.error(
+        t("settings.syncCodexDesktopModelFailed", {
+          error: extractErrorMessage(error),
+        }),
+      );
+    } finally {
+      setSyncingCodexDesktop(false);
+    }
+  };
 
   const isDirty = (app: DirectoryAppId) => {
     const { field } = DIRECTORY_APP[app];
@@ -99,19 +139,56 @@ export function AppConfigSection({
         >
           <SettingsCard>
             {app === "codex" && (
-              <SettingsSwitchRow
-                label={t("settings.preserveCodexOfficialAuthOnSwitch")}
-                help={{
-                  title: t("settings.preserveCodexOfficialAuthOnSwitch"),
-                  body: t(
-                    "settings.preserveCodexOfficialAuthOnSwitchDescription",
-                  ),
-                }}
-                checked={settings.preserveCodexOfficialAuthOnSwitch ?? false}
-                onCheckedChange={(value) =>
-                  void onAutoSave({ preserveCodexOfficialAuthOnSwitch: value })
-                }
-              />
+              <>
+                <SettingsSwitchRow
+                  label={t("settings.preserveCodexOfficialAuthOnSwitch")}
+                  help={{
+                    title: t("settings.preserveCodexOfficialAuthOnSwitch"),
+                    body: t(
+                      "settings.preserveCodexOfficialAuthOnSwitchDescription",
+                    ),
+                  }}
+                  checked={settings.preserveCodexOfficialAuthOnSwitch ?? false}
+                  onCheckedChange={(value) =>
+                    void onAutoSave({
+                      preserveCodexOfficialAuthOnSwitch: value,
+                    })
+                  }
+                />
+                <SettingsSwitchRow
+                  label={t("settings.syncCodexDesktopModel")}
+                  help={{
+                    title: t("settings.syncCodexDesktopModel"),
+                    body: t("settings.syncCodexDesktopModelDescription"),
+                  }}
+                  checked={settings.syncCodexDesktopModel ?? true}
+                  onCheckedChange={(value) =>
+                    void onAutoSave({ syncCodexDesktopModel: value })
+                  }
+                />
+                <SettingsRow
+                  label={t("settings.syncCodexDesktopModelNow")}
+                  help={{
+                    title: t("settings.syncCodexDesktopModelNow"),
+                    body: t("settings.syncCodexDesktopModelNowDescription"),
+                  }}
+                  control={
+                    <Button
+                      variant="neutral"
+                      size="compact"
+                      disabled={syncingCodexDesktop}
+                      onClick={() => void handleSyncCodexDesktop()}
+                    >
+                      {syncingCodexDesktop ? (
+                        <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                      ) : (
+                        <RefreshCw className="h-3.5 w-3.5" />
+                      )}
+                      {t("settings.syncCodexDesktopModelAction")}
+                    </Button>
+                  }
+                />
+              </>
             )}
             <SettingsRow
               label={t("settings.appConfig.configDir")}

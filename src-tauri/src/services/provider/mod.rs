@@ -5,6 +5,7 @@
 pub(crate) mod claude_direct;
 mod claude_editor;
 pub(crate) mod codex_client_catalog;
+pub(crate) mod codex_desktop;
 pub(crate) mod codex_direct;
 mod codex_editor;
 mod codex_login;
@@ -88,6 +89,60 @@ pub fn reapply_current_codex_third_party_live(state: &AppState) -> Result<bool, 
     }
     live::write_live_for_state(state, &AppType::Codex, provider)?;
     Ok(true)
+}
+
+/// 「同步 Codex 桌面端默认模型」开关变更后，按当前模式重写正在使用的 Codex 供应商，
+/// 立即补齐或撤销自动生成的单模型目录并刷新桌面端状态。
+pub fn reapply_current_codex_for_desktop_sync(state: &AppState) -> Result<bool, AppError> {
+    Ok(live::sync_current_provider_for_app_respecting_mode(state, &AppType::Codex)?.is_some())
+}
+
+/// 手动同步当前正在使用的 Codex 供应商模型到 Codex 桌面端（26.1117+）：
+/// 1. 先按当前模式重放一次 live 写入，自动修复桌面端可能回写污染的 `config.toml` 与
+///    `cc-switch-model-catalog.json`；
+/// 2. 再将当前卡的模型与推理强度写入已存在的 `.codex-global-state.sqlite` 与
+///    `.codex-global-state.json`，并返回详细报告。
+pub fn sync_codex_desktop_model_now(
+    state: &AppState,
+) -> Result<codex_desktop::DesktopSyncReport, AppError> {
+    let _switch_guard = crate::mode::controller::lock_settled_blocking(state, &AppType::Codex)?;
+    let Some(current_id) = crate::mode::current::provider_for(
+        &state.db,
+        &AppType::Codex,
+        crate::mode::current::Purpose::InUse,
+    )?
+    else {
+        return Err(AppError::Message(
+            "当前没有已启用的 Codex 供应商，无法同步到桌面端".to_string(),
+        ));
+    };
+    let providers = state.db.get_provider_rows(&AppType::Codex)?;
+    let Some(provider) = providers.get(&current_id)? else {
+        return Err(AppError::Message(format!(
+            "未找到当前 Codex 供应商: {current_id}"
+        )));
+    };
+
+    let projection = codex_direct::project(provider)?;
+    let selection = codex_desktop::extract_selection_from_config(&projection.catalog_input_text())
+        .ok_or_else(|| {
+            AppError::Message(
+                "当前 Codex 供应商配置中未设置顶层 model，无法同步到桌面端".to_string(),
+            )
+        })?;
+
+    // 按当前模式重放一次写入，恢复可能被 Codex Desktop 覆盖的 config.toml 和模型目录
+    live::sync_live_for_provider_respecting_mode(state, &AppType::Codex, provider, None)?;
+
+    let codex_dir = crate::codex_config::get_codex_config_dir();
+    let catalog_written = crate::live::project::codex::live_catalog_is_ours(
+        &codex_direct::read_config_text(),
+    ) && crate::codex_config::get_codex_model_catalog_path().is_file();
+    Ok(codex_desktop::sync_global_state_in(
+        &codex_dir,
+        &selection,
+        catalog_written,
+    ))
 }
 
 /// 新版不再读通用配置片段，但旧设备拿到新建的行时仍按这个标记兼容。
@@ -2234,5 +2289,158 @@ requires_openai_auth = true
             .stop()
             .await
             .expect("stop proxy service");
+    }
+
+    #[test]
+    #[serial]
+    fn codex_desktop_switch_generates_minimal_catalog_and_syncs_global_state() {
+        let _home = TempUserHome::new();
+        crate::settings::reload_settings().expect("reload settings");
+
+        let codex_dir = crate::codex_config::get_codex_config_dir();
+        fs::create_dir_all(&codex_dir).expect("create .codex dir");
+        let sqlite_path = codex_dir.join(codex_desktop::GLOBAL_STATE_SQLITE_FILENAME);
+        let json_path = codex_dir.join(codex_desktop::GLOBAL_STATE_JSON_FILENAME);
+        {
+            let conn = rusqlite::Connection::open(&sqlite_path).expect("open desktop sqlite");
+            conn.execute_batch(
+                "CREATE TABLE settings (scope TEXT NOT NULL, key TEXT NOT NULL, value TEXT NOT NULL, PRIMARY KEY (scope, key));
+                 INSERT INTO settings (scope, key, value) VALUES (
+                   'electron-owner-atoms:signed-out',
+                   'composer-recent-model-configurations-v1',
+                   '[{\"model\":\"gpt-6.2-sol\",\"reasoningEffort\":\"low\",\"serviceTier\":null}]'
+                 );",
+            )
+            .expect("seed desktop sqlite");
+        }
+        fs::write(
+            &json_path,
+            serde_json::to_string_pretty(&json!({
+                "electron-owner-atoms:signed-out": {
+                    "composer-recent-model-configurations-v1": [
+                        { "model": "gpt-6.2-sol", "reasoningEffort": "low", "serviceTier": null }
+                    ]
+                }
+            }))
+            .unwrap(),
+        )
+        .expect("seed desktop json");
+
+        let db = Arc::new(Database::memory().expect("init db"));
+        let state = AppState::new(db.clone());
+        let provider = Provider::with_id(
+            "ds".into(),
+            "DeepSeek Relay".into(),
+            json!({
+                "auth": { "OPENAI_API_KEY": "sk-ds-test" },
+                "config": "model_provider = \"custom\"\nmodel = \"deepseek-flash\"\nmodel_reasoning_effort = \"high\"\n\n[model_providers.custom]\nname = \"DeepSeek Relay\"\nbase_url = \"https://relay.example/v1\"\nwire_api = \"responses\"\n"
+            }),
+            None,
+        );
+        db.save_provider(&AppType::Codex, &provider)
+            .expect("save codex provider");
+
+        ProviderService::switch(&state, AppType::Codex, "ds").expect("switch codex");
+
+        let live_toml =
+            fs::read_to_string(crate::codex_config::get_codex_config_path()).expect("read toml");
+        assert!(live_toml.contains("model = \"deepseek-flash\""));
+        assert!(live_toml.contains("model_catalog_json"));
+
+        let catalog: Value =
+            read_json_file(&crate::codex_config::get_codex_model_catalog_path())
+                .expect("read minimal catalog");
+        assert_eq!(catalog[codex_desktop::AUTO_DESKTOP_CATALOG_MARKER], json!(true));
+        assert_eq!(catalog["models"][0]["slug"], "deepseek-flash");
+
+        // 自动兜底目录不能在反向解析时被当成用户显式配置的 modelCatalog
+        assert_eq!(
+            crate::codex_config::read_codex_model_catalog_simplified_from_live()
+                .expect("reverse parse"),
+            None
+        );
+
+        // SQLite 与 JSON 镜像都已置顶 deepseek-flash
+        let conn = rusqlite::Connection::open(&sqlite_path).expect("reopen desktop sqlite");
+        let recent_raw: String = conn
+            .query_row(
+                "SELECT value FROM settings WHERE scope = 'electron-owner-atoms:signed-out' AND key = 'composer-recent-model-configurations-v1'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("read recent models");
+        let recent: Value = serde_json::from_str(&recent_raw).unwrap();
+        assert_eq!(
+            recent[0],
+            json!({ "model": "deepseek-flash", "reasoningEffort": "high", "serviceTier": null })
+        );
+        assert_eq!(recent[1]["model"], "gpt-6.2-sol");
+
+        let synced_json: Value = read_json_file(&json_path).expect("read desktop json");
+        assert_eq!(
+            synced_json["electron-owner-atoms:signed-out"]
+                ["composer-recent-model-configurations-v1"][0]["model"],
+            "deepseek-flash"
+        );
+
+        // 模拟 Codex Desktop 运行期回写污染 config.toml 与状态文件，再用手动同步恢复
+        fs::write(
+            crate::codex_config::get_codex_config_path(),
+            "model_provider = \"custom\"\nmodel = \"gpt-5.6-sol\"\n\n[model_providers.custom]\nname = \"DeepSeek Relay\"\nbase_url = \"https://relay.example/v1\"\nwire_api = \"responses\"\n",
+        )
+        .expect("simulate desktop pollution");
+        conn.execute(
+            "UPDATE settings SET value = ?1 WHERE scope = 'electron-owner-atoms:signed-out' AND key = 'composer-recent-model-configurations-v1'",
+            rusqlite::params![r#"[{"model":"gpt-5.6-sol","reasoningEffort":"low","serviceTier":null}]"#],
+        )
+        .expect("simulate desktop flush");
+        drop(conn);
+
+        let report = sync_codex_desktop_model_now(&state).expect("manual sync");
+        assert!(report.desktop_detected);
+        assert!(report.sqlite_updated);
+        assert!(report.json_updated);
+        assert!(report.catalog_written);
+        assert_eq!(report.model, "deepseek-flash");
+        assert_eq!(report.reasoning_effort.as_deref(), Some("high"));
+
+        let repaired_toml =
+            fs::read_to_string(crate::codex_config::get_codex_config_path()).expect("repaired toml");
+        assert!(repaired_toml.contains("model = \"deepseek-flash\""));
+        assert!(repaired_toml.contains("model_catalog_json"));
+
+        // 关闭同步开关后切换：不写自动兜底目录，也不修改桌面端状态文件
+        let mut settings = crate::settings::get_settings();
+        settings.sync_codex_desktop_model = false;
+        crate::settings::update_settings(settings).expect("disable desktop sync");
+
+        let other = Provider::with_id(
+            "qwen".into(),
+            "Qwen Relay".into(),
+            json!({
+                "auth": { "OPENAI_API_KEY": "sk-qwen-test" },
+                "config": "model_provider = \"custom\"\nmodel = \"qwen3.8-max\"\n\n[model_providers.custom]\nname = \"Qwen Relay\"\nbase_url = \"https://qwen.example/v1\"\nwire_api = \"responses\"\n"
+            }),
+            None,
+        );
+        db.save_provider(&AppType::Codex, &other)
+            .expect("save qwen provider");
+        ProviderService::switch(&state, AppType::Codex, "qwen").expect("switch qwen");
+
+        let toml_off =
+            fs::read_to_string(crate::codex_config::get_codex_config_path()).expect("read toml off");
+        assert!(toml_off.contains("model = \"qwen3.8-max\""));
+        assert!(!toml_off.contains("model_catalog_json"));
+
+        let conn = rusqlite::Connection::open(&sqlite_path).expect("check untouched sqlite");
+        let untouched_raw: String = conn
+            .query_row(
+                "SELECT value FROM settings WHERE scope = 'electron-owner-atoms:signed-out' AND key = 'composer-recent-model-configurations-v1'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("read untouched recent models");
+        let untouched: Value = serde_json::from_str(&untouched_raw).unwrap();
+        assert_eq!(untouched[0]["model"], "deepseek-flash");
     }
 }

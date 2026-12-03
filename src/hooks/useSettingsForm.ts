@@ -39,6 +39,7 @@ function normalizeSettings(
     useAppWindowControls: data.useAppWindowControls ?? false,
     preserveCodexOfficialAuthOnSwitch:
       data.preserveCodexOfficialAuthOnSwitch ?? false,
+    syncCodexDesktopModel: data.syncCodexDesktopModel ?? true,
     codexStackClassicTools: data.codexStackClassicTools ?? true,
     ...sanitizeDirectoryFields(data),
     language: normalizeLanguage(data.language ?? readPersistedLanguage()),
@@ -102,6 +103,7 @@ export function useSettingsForm(): UseSettingsFormResult {
           ({
             useAppWindowControls: false,
             preserveCodexOfficialAuthOnSwitch: false,
+            syncCodexDesktopModel: true,
             codexStackClassicTools: true,
             language: readPersistedLanguage(),
           } as SettingsFormState);

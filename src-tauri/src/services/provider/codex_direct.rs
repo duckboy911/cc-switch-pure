@@ -25,8 +25,8 @@ use crate::codex_config::{
 use crate::codex_config::{
     codex_auth_has_credential_login_material, codex_config_auth_store_mode,
     codex_disables_web_search, extract_codex_auth_api_key, get_codex_auth_path,
-    get_codex_config_path, get_codex_model_catalog_path, plan_codex_model_catalog,
-    CodexAuthStoreMode,
+    get_codex_config_dir, get_codex_config_path, get_codex_model_catalog_path,
+    plan_codex_model_catalog, CodexAuthStoreMode,
 };
 use crate::config::sorted_json_bytes;
 use crate::database::Database;
@@ -410,6 +410,8 @@ pub(crate) struct Planned {
     openai_route: Option<String>,
     /// 代理契约（直连时也算，没有用处）。
     pub contract: Contract,
+    /// 从目标供应商配置中提取的默认模型与推理强度（用于同步 Codex 桌面端状态）。
+    desktop_selection: Option<super::codex_desktop::DesktopModelSelection>,
 }
 
 impl Planned {
@@ -581,6 +583,9 @@ pub(crate) fn plan(
             effort.as_deref(),
         ));
     }
+    let desktop_selection = projection.as_ref().and_then(|projection| {
+        super::codex_desktop::extract_selection_from_config(&projection.catalog_input_text())
+    });
     let catalog = match (stack_catalog, provider, &projection) {
         (Some(catalog), _, _) => {
             // 窗口类全局键会覆盖目录里的每一行，改由各家写进自己的行。
@@ -588,12 +593,32 @@ pub(crate) fn plan(
             Some(catalog)
         }
         (None, Some(provider), Some(projection)) => {
-            plan_codex_model_catalog(
+            let profile = crate::proxy::providers::resolve_codex_catalog_tool_profile(provider);
+            let explicit = plan_codex_model_catalog(
                 &provider.settings_config,
                 &projection.catalog_input_text(),
-                crate::proxy::providers::resolve_codex_catalog_tool_profile(provider),
+                profile,
             )?
-            .catalog
+            .catalog;
+            match explicit {
+                Some(catalog) => Some(catalog),
+                None if !official
+                    && row_catalog_pointer(&projection.top).is_none()
+                    && super::codex_desktop::should_auto_catalog(&get_codex_config_dir()) =>
+                {
+                    desktop_selection
+                        .as_ref()
+                        .map(|selection| {
+                            super::codex_desktop::build_minimal_desktop_catalog(
+                                &selection.model,
+                                &projection.catalog_input_text(),
+                                profile,
+                            )
+                        })
+                        .transpose()?
+                }
+                None => None,
+            }
         }
         _ => None,
     };
@@ -637,6 +662,7 @@ pub(crate) fn plan(
         retired_keys: facts.third_party_keys,
         official_logins: facts.official_logins,
         contract,
+        desktop_selection,
     })
 }
 
@@ -1089,6 +1115,7 @@ pub(crate) fn run_with_edits(
                 .map_err(|e| AppError::Message(format!("序列化 Codex 登录暂存失败: {e}")))
         })
         .transpose()?;
+    let desktop_selection = planned.desktop_selection;
     let catalog_patch = planned.catalog.map(WholeFile::Write);
     // 先应用编辑器里的全局改动（有的话），再换关键字段。
     let mut config_steps: Vec<&dyn TomlDocPatch> = Vec::new();
@@ -1126,6 +1153,11 @@ pub(crate) fn run_with_edits(
     let report = write.run(op, &changes, pending);
     // 按磁盘上的实际内容记新启动的 Codex 会读到的目录：失败时可能已经发布了一部分。
     super::codex_client_catalog::observe(store);
+    if report.is_ok() && op != op::DETACH && crate::settings::sync_codex_desktop_model() {
+        if let Some(selection) = desktop_selection.as_ref() {
+            super::codex_desktop::sync_global_state_best_effort(&get_codex_config_dir(), selection);
+        }
+    }
     report
 }
 
