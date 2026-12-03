@@ -672,9 +672,15 @@ fn import_rejects_malformed_unsupported_or_invalid_payloads_without_mutating_sto
         (r#"{"schema_version": "1", "providers": []}"#, "版本非整数"),
         (r#"{"schema_version": 0, "providers": []}"#, "不支持版本 0"),
         (r#"{"schema_version": 2, "providers": []}"#, "不支持版本 2"),
-        (r#"{"schema_version": 1, "exported_at": 123, "providers": []}"#, "时间类型错误"),
+        (
+            r#"{"schema_version": 1, "exported_at": 123, "providers": []}"#,
+            "时间类型错误",
+        ),
         (r#"{"schema_version": 1}"#, "缺少 providers 列表"),
-        (r#"{"schema_version": 1, "providers": {}}"#, "providers 非数组"),
+        (
+            r#"{"schema_version": 1, "providers": {}}"#,
+            "providers 非数组",
+        ),
         (
             r#"{
                 "schema_version": 1,
