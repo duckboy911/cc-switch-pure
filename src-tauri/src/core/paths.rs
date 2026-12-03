@@ -25,7 +25,9 @@ impl EnvironmentPaths {
 
     pub fn from_system() -> Result<Self, CoreError> {
         let home_dir = dirs::home_dir().ok_or(CoreError::HomeDirUnavailable)?;
-        Ok(Self::resolve_from_env(home_dir, |key| std::env::var(key).ok()))
+        Ok(Self::resolve_from_env(home_dir, |key| {
+            std::env::var(key).ok()
+        }))
     }
 
     pub fn resolve_from_env<F>(home_dir: PathBuf, get_env: F) -> Self

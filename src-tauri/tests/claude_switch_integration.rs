@@ -122,7 +122,10 @@ fn add_provider_rejects_invalid_name_key_or_base_url() {
         ClaudeAuthField::AnthropicAuthToken,
         ClaudeModelConfig::default(),
     );
-    assert!(matches!(service.add_provider(empty_name), Err(CoreError::Validation(_))));
+    assert!(matches!(
+        service.add_provider(empty_name),
+        Err(CoreError::Validation(_))
+    ));
 
     let empty_key = relay_input(
         "中转站",
@@ -131,7 +134,10 @@ fn add_provider_rejects_invalid_name_key_or_base_url() {
         ClaudeAuthField::AnthropicAuthToken,
         ClaudeModelConfig::default(),
     );
-    assert!(matches!(service.add_provider(empty_key), Err(CoreError::Validation(_))));
+    assert!(matches!(
+        service.add_provider(empty_key),
+        Err(CoreError::Validation(_))
+    ));
 
     assert_invalid_url(&service, "");
     assert_invalid_url(&service, "relay.example.com");
@@ -169,7 +175,10 @@ fn switch_claude_relay_creates_missing_parent_dirs_and_writes_owned_fields() {
     let switched = service
         .switch_provider(TargetAgent::ClaudeCode, &provider_id)
         .expect("switch provider");
-    assert_eq!(switched.active_provider_id.as_deref(), Some(provider_id.as_str()));
+    assert_eq!(
+        switched.active_provider_id.as_deref(),
+        Some(provider_id.as_str())
+    );
 
     let live_path = paths.claude_live_config_path();
     assert!(live_path.exists());
@@ -236,7 +245,10 @@ fn switch_claude_relay_preserves_non_owned_settings_order_format_and_clears_stal
 
     let updated_raw = fs::read_to_string(&live_path).expect("read updated live config");
     assert!(updated_raw.contains("\r\n"), "should preserve CRLF");
-    assert!(updated_raw.contains("\r\n    \"hooks\":"), "should preserve 4-space indentation");
+    assert!(
+        updated_raw.contains("\r\n    \"hooks\":"),
+        "should preserve 4-space indentation"
+    );
 
     let json: Value = serde_json::from_str(&updated_raw).expect("parse updated json");
     let root = json.as_object().expect("root object");
@@ -258,7 +270,10 @@ fn switch_claude_relay_preserves_non_owned_settings_order_format_and_clears_stal
     let expected_non_owned = "DISABLE_TELEMETRY,API_TIMEOUT_MS,CLAUDE_CODE_USE_POWERSHELL_TOOL";
     let expected_owned =
         "ANTHROPIC_BASE_URL,ANTHROPIC_AUTH_TOKEN,ANTHROPIC_MODEL,ANTHROPIC_DEFAULT_SONNET_MODEL";
-    assert_eq!(env_keys.join(","), format!("{expected_non_owned},{expected_owned}"));
+    assert_eq!(
+        env_keys.join(","),
+        format!("{expected_non_owned},{expected_owned}")
+    );
     assert_eq!(env["DISABLE_TELEMETRY"], "1");
     assert_eq!(env["API_TIMEOUT_MS"], "600000");
     assert_eq!(env["CLAUDE_CODE_USE_POWERSHELL_TOOL"], "1");
@@ -307,11 +322,17 @@ fn switch_between_auth_token_and_api_key_clears_unselected_credential() {
     let switched_b = service
         .switch_provider(TargetAgent::ClaudeCode, &id_b)
         .expect("switch to B");
-    assert_eq!(switched_b.active_provider_id.as_deref(), Some(id_b.as_str()));
+    assert_eq!(
+        switched_b.active_provider_id.as_deref(),
+        Some(id_b.as_str())
+    );
 
     let raw_b = fs::read_to_string(paths.claude_live_config_path()).expect("read B");
     let json_b: Value = serde_json::from_str(&raw_b).expect("parse B");
-    assert_eq!(json_b["env"]["ANTHROPIC_BASE_URL"], "https://apikey.example.com");
+    assert_eq!(
+        json_b["env"]["ANTHROPIC_BASE_URL"],
+        "https://apikey.example.com"
+    );
     assert_eq!(json_b["env"]["ANTHROPIC_API_KEY"], "sk-apikey-2222");
     assert!(json_b["env"].get("ANTHROPIC_AUTH_TOKEN").is_none());
 }
@@ -371,7 +392,10 @@ fn first_write_backup_captures_original_bytes_once_across_multiple_switches() {
 
     assert_eq!(source_files.len(), 1);
     assert_eq!(snapshot_files.len(), 1);
-    assert_eq!(fs::read(&snapshot_files[0]).expect("read snapshot"), original_bytes);
+    assert_eq!(
+        fs::read(&snapshot_files[0]).expect("read snapshot"),
+        original_bytes
+    );
     let marker = fs::read_to_string(&source_files[0]).expect("read source marker");
     assert_eq!(marker, live_path.to_string_lossy());
 
@@ -466,14 +490,23 @@ fn environment_paths_honors_claude_config_dir_and_falls_back_to_home() {
         "CLAUDE_CONFIG_DIR" => Some(custom_str.clone()),
         _ => None,
     });
-    assert_eq!(with_env.claude_live_config_path(), custom_claude.join("settings.json"));
-    assert_eq!(with_env.store_file(), home.join(".cc-switch-pure").join("providers.json"));
+    assert_eq!(
+        with_env.claude_live_config_path(),
+        custom_claude.join("settings.json")
+    );
+    assert_eq!(
+        with_env.store_file(),
+        home.join(".cc-switch-pure").join("providers.json")
+    );
 
     let blank_env = EnvironmentPaths::resolve_from_env(home.clone(), |key| match key {
         "CLAUDE_CONFIG_DIR" => Some("   ".to_string()),
         _ => None,
     });
-    assert_eq!(blank_env.claude_live_config_path(), home.join(".claude").join("settings.json"));
+    assert_eq!(
+        blank_env.claude_live_config_path(),
+        home.join(".claude").join("settings.json")
+    );
 
     // End-to-end Switch writes to the CLAUDE_CONFIG_DIR target, not ~/.claude.
     let service = SwitchService::new(with_env);
@@ -531,7 +564,10 @@ fn switch_writes_through_symlink_without_replacing_symlink() {
     let updated_raw = fs::read_to_string(&real_file).expect("read target");
     let updated: Value = serde_json::from_str(&updated_raw).expect("parse target");
     assert_eq!(updated["hooks"]["keep"], true);
-    assert_eq!(updated["env"]["ANTHROPIC_BASE_URL"], "https://symlink.example.com");
+    assert_eq!(
+        updated["env"]["ANTHROPIC_BASE_URL"],
+        "https://symlink.example.com"
+    );
 }
 
 #[test]
