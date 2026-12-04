@@ -4,6 +4,8 @@
 
 # CC Switch Pure
 
+**简体中文** | [English](./README.en.md)
+
 **基于 [`farion1231/cc-switch`](https://github.com/farion1231/cc-switch) 深度裁剪的纯净桌面版——专注 Claude Code、Codex、Pi、DeepSeek Harness、ZCode 供应商管理、本地 Proxy 路由与用量中心。**
 
 </div>
